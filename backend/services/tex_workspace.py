@@ -19,19 +19,34 @@ import pymupdf
 from PIL import Image
 
 from backend.config import DATA_DIR
-from backend.services.doc_io import parse_outline
+from backend.services.doc_io import parse_outline, split_tex_document_lossless
 from backend.services.figure_patcher import inspect_pdf_figure, inspect_svg_text_nodes
 
 WORKSPACES_DIR = DATA_DIR / "workspaces"
 WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
 
 _ACTIVE_ROOT: Path | None = None
+_WORKSPACES: dict[str, Path] = {}
 _SKIP_DIRS = {".git", "__pycache__", "__MACOSX", "node_modules", ".idea", ".vscode"}
 _IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".pdf"}
 
 
 def get_active_workspace_root() -> Path | None:
     return _ACTIVE_ROOT if (_ACTIVE_ROOT and _ACTIVE_ROOT.exists()) else None
+
+
+def set_active_workspace_root(root_dir: str | None) -> bool:
+    """Switch active LaTeX workspace root among multiple mounted paper projects."""
+    global _ACTIVE_ROOT
+    if not root_dir:
+        _ACTIVE_ROOT = None
+        return True
+    p = Path(root_dir).resolve()
+    if p.exists() and p.is_dir():
+        _ACTIVE_ROOT = p
+        _WORKSPACES[str(p)] = p
+        return True
+    return False
 
 
 def _safe_resolve(rel: str, root: Path | None = None) -> Path:
@@ -55,14 +70,80 @@ def _extract_tex_title(tex_text: str, fallback: str) -> str:
     return fallback
 
 
-def _split_tex_preamble(tex_text: str) -> tuple[str, str]:
-    m_b = re.search(r"\\begin\{document\}", tex_text)
-    m_e = re.search(r"\\end\{document\}", tex_text)
-    if m_b:
-        pre = tex_text[: m_b.end()]
-        body = tex_text[m_b.end() : m_e.start() if m_e else len(tex_text)].strip()
-        return pre, body
-    return "", tex_text
+def _extract_tex_author(tex_text: str) -> str:
+    m = re.search(r"\\author(?:\[[^\]]*\])?\{([\s\S]*?)\}", tex_text)
+    if not m:
+        return ""
+    raw = m.group(1)
+    raw = re.sub(r"\\(?:and|thanks\{[\s\S]*?\}|footnote\{[\s\S]*?\}|affil(?:\[[^\]]*\])?\{[\s\S]*?\})", " · ", raw)
+    raw = re.sub(r"\\[a-zA-Z]+\*?\{([^}]*)\}", r"\1", raw)
+    raw = re.sub(r"\\wacvPaperID", "****", raw)
+    raw = re.sub(r"\\\\", " · ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip(" ·")
+    return raw[:180]
+
+
+def _find_compiled_pdf(root: Path, main_tex_rel: str = "") -> tuple[str, int]:
+    """Detect an already-compiled full-paper PDF (e.g. main.pdf) inside a LaTeX workspace."""
+    cands: list[Path] = []
+    if main_tex_rel:
+        mp = root / main_tex_rel
+        cands.append(mp.with_suffix(".pdf"))
+    for pref in ("main.pdf", "paper.pdf", "manuscript.pdf", "main_review.pdf"):
+        cands.append(root / pref)
+    for p in sorted(root.glob("*.pdf")):
+        if (p.parent / f"{p.stem}.tex").exists():
+            cands.append(p)
+    seen: set[Path] = set()
+    for c in cands:
+        if c in seen or not c.exists() or not c.is_file():
+            continue
+        seen.add(c)
+        try:
+            doc = pymupdf.open(str(c))
+            n_pages = len(doc)
+            doc.close()
+            if n_pages >= 1:
+                return c.resolve().relative_to(root.resolve()).as_posix(), n_pages
+        except Exception:
+            continue
+    return "", 0
+
+
+def _split_tex_preamble(tex_text: str) -> tuple[str, str, str]:
+    """Losslessly split LaTeX into `(preamble, body, postamble)` preserving comments and whitespace."""
+    return split_tex_document_lossless(tex_text)
+
+
+def _detect_file_encoding_meta(path: Path) -> tuple[str, bool]:
+    """Detect original line ending (`\\r\\n` vs `\\n`) and UTF-8 BOM from file (or its untouched `.bak`)."""
+    src = path.with_suffix(path.suffix + ".bak")
+    if not src.exists():
+        src = path
+    if not src.exists() or not src.is_file():
+        return "\n", False
+    try:
+        raw = src.read_bytes()
+        had_bom = raw.startswith(b"\xef\xbb\xbf")
+        newline = "\r\n" if b"\r\n" in raw else "\n"
+        return newline, had_bom
+    except Exception:
+        return "\n", False
+
+
+def _reassemble_tex_lossless(content: str, preamble: str = "", postamble: str = "") -> str:
+    if preamble and re.search(r"\\begin\{document\}", preamble):
+        if postamble:
+            return f"{preamble}{content}{postamble}"
+        if re.search(r"\\end\{document\}", content):
+            return f"{preamble}{content}"
+        sep = "" if (not content or content.endswith("\n")) else "\n"
+        return f"{preamble}{content}{sep}\\end{{document}}\n"
+    if preamble.strip():
+        if postamble:
+            return f"{preamble.rstrip()}\n\\begin{{document}}\n{content}{postamble}"
+        return f"{preamble.rstrip()}\n\\begin{{document}}\n{content}\n\\end{{document}}\n"
+    return content
 
 
 def _extract_graphics_paths(tex_text: str) -> list[str]:
@@ -105,6 +186,7 @@ def scan_latex_workspace(root_dir: Path, expand_inputs: bool = False) -> dict[st
         root = top_visible[0].resolve()
 
     _ACTIVE_ROOT = root
+    _WORKSPACES[str(root)] = root
 
     tex_files: list[dict[str, Any]] = []
     bib_files: list[dict[str, Any]] = []
@@ -144,15 +226,20 @@ def scan_latex_workspace(root_dir: Path, expand_inputs: bool = False) -> dict[st
         main_tex = sorted(entries, key=lambda x: (x["rel"].count("/"), len(x["rel"])))[0] if entries else (tex_files[0] if tex_files else None)
 
     title = root.name
+    author = ""
     preamble = ""
+    postamble = ""
     content = ""
     graphics_paths: list[str] = []
     if main_tex:
         main_path = root / main_tex["rel"]
         full_raw = _expand_tex_inputs(root, main_path) if expand_inputs else main_path.read_text(encoding="utf-8-sig", errors="replace")
         title = _extract_tex_title(full_raw, root.name)
-        preamble, content = _split_tex_preamble(full_raw)
+        author = _extract_tex_author(full_raw)
+        preamble, content, postamble = _split_tex_preamble(full_raw)
         graphics_paths = _extract_graphics_paths(full_raw)
+
+    compiled_pdf, compiled_pdf_pages = _find_compiled_pdf(root, main_tex["rel"] if main_tex else "")
 
     # Concatenate .bib files so Citation Lab works automatically on the full LaTeX workspace
     bibtex_parts = []
@@ -168,9 +255,13 @@ def scan_latex_workspace(root_dir: Path, expand_inputs: bool = False) -> dict[st
         "root_dir": str(root),
         "project_name": root.name,
         "title": title,
+        "author": author,
         "main_tex": main_tex["rel"] if main_tex else "",
         "active_file": main_tex["rel"] if main_tex else "",
+        "compiled_pdf": compiled_pdf,
+        "compiled_pdf_pages": compiled_pdf_pages,
         "preamble": preamble,
+        "postamble": postamble,
         "content": content,
         "outline": parse_outline(content, "latex"),
         "bibtex": merged_bib,
@@ -231,10 +322,10 @@ def import_workspace_uploaded_files(project_name: str, items: list[tuple[str, by
     return scan_latex_workspace(dest, expand_inputs=False)
 
 
-def resolve_workspace_figure(ref: str) -> Path | None:
+def resolve_workspace_figure(ref: str, root_dir: str | None = None) -> Path | None:
     """Resolve a relative figure path or LaTeX \\includegraphics reference (even without extension)."""
-    root = get_active_workspace_root()
-    if not root:
+    root = Path(root_dir).resolve() if (root_dir and Path(root_dir).exists()) else get_active_workspace_root()
+    if not root or not root.exists():
         return None
     cleaned = ref.strip().strip('"').strip("'").lstrip("./")
     if not cleaned:
@@ -267,44 +358,66 @@ def resolve_workspace_figure(ref: str) -> Path | None:
     return None
 
 
-def read_workspace_asset_preview(ref: str) -> tuple[bytes, str]:
+def read_workspace_asset_preview(ref: str, root_dir: str | None = None) -> tuple[bytes, str]:
     """Return image bytes + media_type for live preview (auto-rasterizes .pdf figures to PNG)."""
-    p = resolve_workspace_figure(ref)
+    p = resolve_workspace_figure(ref, root_dir=root_dir)
     if not p:
         raise FileNotFoundError(f"工作区中未找到图片：{ref}")
     ext = p.suffix.lower()
     if ext == ".pdf":
         doc = pymupdf.open(str(p))
-        pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(2.0, 2.0), alpha=False)
-        return pix.tobytes("png"), "image/png"
+        pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(2.2, 2.2), alpha=False)
+        raw = pix.tobytes("png")
+        doc.close()
+        return raw, "image/png"
     if ext == ".svg":
         return p.read_bytes(), "image/svg+xml"
     mime = mimetypes.guess_type(str(p))[0] or "image/png"
     return p.read_bytes(), mime
 
 
-def read_workspace_text_file(rel: str, expand_inputs: bool = False) -> dict[str, Any]:
-    p = _safe_resolve(rel)
+def read_workspace_text_file(rel: str, expand_inputs: bool = False, root_dir: str | None = None) -> dict[str, Any]:
+    root = Path(root_dir).resolve() if (root_dir and Path(root_dir).exists()) else get_active_workspace_root()
+    p = _safe_resolve(rel, root=root)
     if not p.exists() or not p.is_file():
         raise FileNotFoundError(f"文件不存在：{rel}")
-    root = get_active_workspace_root()
     assert root is not None
     raw = _expand_tex_inputs(root, p) if (expand_inputs and p.suffix.lower() == ".tex") else p.read_text(encoding="utf-8-sig", errors="replace")
     if p.suffix.lower() == ".tex":
-        pre, body = _split_tex_preamble(raw)
-        return {"ok": True, "rel": rel, "full_path": str(p), "preamble": pre, "content": body if pre else raw, "raw": raw, "outline": parse_outline(raw, "latex")}
-    return {"ok": True, "rel": rel, "full_path": str(p), "preamble": "", "content": raw, "raw": raw}
+        pre, body, post = _split_tex_preamble(raw)
+        return {
+            "ok": True,
+            "rel": rel,
+            "full_path": str(p),
+            "preamble": pre,
+            "postamble": post,
+            "content": body if pre else raw,
+            "raw": raw,
+            "outline": parse_outline(raw, "latex"),
+        }
+    return {"ok": True, "rel": rel, "full_path": str(p), "preamble": "", "postamble": "", "content": raw, "raw": raw}
 
 
-def save_workspace_text_file(rel: str, content: str, preamble: str = "") -> dict[str, Any]:
-    p = _safe_resolve(rel)
+def save_workspace_text_file(
+    rel: str,
+    content: str,
+    preamble: str = "",
+    postamble: str = "",
+    root_dir: str | None = None,
+) -> dict[str, Any]:
+    root = Path(root_dir).resolve() if (root_dir and Path(root_dir).exists()) else get_active_workspace_root()
+    p = _safe_resolve(rel, root=root)
     p.parent.mkdir(parents=True, exist_ok=True)
     # Create a one-time backup before first overwrite so user's original LaTeX is always safe
     bak = p.with_suffix(p.suffix + ".bak")
     if p.exists() and not bak.exists():
         bak.write_bytes(p.read_bytes())
-    final_text = f"{preamble}\n\n{content}\n\\end{{document}}\n" if (preamble.strip() and "\\begin{document}" in preamble and "\\end{document}" not in content) else content
-    p.write_text(final_text, encoding="utf-8")
+    newline, had_bom = _detect_file_encoding_meta(p)
+    final_text = _reassemble_tex_lossless(content, preamble=preamble, postamble=postamble)
+    final_norm = final_text.replace("\r\n", "\n")
+    if newline == "\r\n":
+        final_norm = final_norm.replace("\n", "\r\n")
+    p.write_bytes(final_norm.encode("utf-8-sig" if had_bom else "utf-8"))
     return {"ok": True, "rel": rel, "full_path": str(p)}
 
 
@@ -357,12 +470,59 @@ def workspace_figure_to_data_url(rel: str) -> dict[str, Any]:
     }
 
 
-def export_submission_zip_bytes() -> tuple[bytes, str, int]:
-    """Package clean journal/Overleaf submission.zip excluding build artifacts (.aux/.log/.bak/compiled PDF)."""
-    root = get_active_workspace_root()
+def get_full_paper_preview(root_dir: str | None = None, main_tex: str | None = None) -> dict[str, Any]:
+    """Expand ALL \\input{} / \\include{} sections recursively so Preview renders the complete paper."""
+    base = Path(root_dir).resolve() if root_dir else get_active_workspace_root()
+    if not base or not base.exists():
+        raise ValueError("当前未挂载 LaTeX 工作区目录")
+    # Also activate this workspace root so subsequent relative lookups succeed seamlessly
+    set_active_workspace_root(str(base))
+    target_rel = main_tex or ""
+    if not target_rel:
+        for cand in ("main.tex", "paper.tex", "manuscript.tex"):
+            if (base / cand).exists():
+                target_rel = cand
+                break
+        if not target_rel:
+            texs = sorted(base.glob("*.tex"))
+            target_rel = texs[0].name if texs else ""
+    if not target_rel:
+        raise ValueError("工作区内未找到主 .tex 文件")
+    p = _safe_resolve(target_rel, root=base)
+    full_raw = _expand_tex_inputs(base, p)
+    title = _extract_tex_title(full_raw, base.name)
+    author = _extract_tex_author(full_raw)
+    preamble, body, postamble = _split_tex_preamble(full_raw)
+    compiled_pdf, compiled_pdf_pages = _find_compiled_pdf(base, target_rel)
+    return {
+        "ok": True,
+        "title": title,
+        "author": author,
+        "main_tex": target_rel,
+        "compiled_pdf": compiled_pdf,
+        "compiled_pdf_pages": compiled_pdf_pages,
+        "preamble": preamble,
+        "postamble": postamble,
+        "content": body,
+        "outline": parse_outline(body, "latex"),
+    }
+
+
+def export_submission_zip_bytes(
+    root_dir: str | None = None,
+    override_files: dict[str, dict[str, str]] | None = None,
+) -> tuple[bytes, str, int]:
+    """Package clean journal/Overleaf submission.zip excluding build artifacts (.aux/.log/.bak/compiled PDF).
+    Optional `override_files` maps `rel -> {"content", "preamble", "postamble"}` so unsaved in-memory edits
+    are packaged cleanly with lossless line endings & BOM without forcibly mutating the source folder."""
+    root = Path(root_dir).resolve() if (root_dir and Path(root_dir).exists()) else get_active_workspace_root()
     if not root:
         raise ValueError("尚未打开任何 LaTeX 论文工作区")
     skip_exts = {".aux", ".bbl", ".blg", ".brf", ".log", ".out", ".fls", ".fdb_latexmk", ".synctex", ".bak", ".toc", ".lof", ".lot", ".nav", ".snm"}
+    norm_overrides: dict[str, dict[str, str]] = {}
+    for k, v in (override_files or {}).items():
+        if isinstance(v, dict) and isinstance(v.get("content"), str):
+            norm_overrides[k.replace("\\", "/").lstrip("./")] = v
     buf = io.BytesIO()
     count = 0
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -378,7 +538,22 @@ def export_submission_zip_bytes() -> tuple[bytes, str, int]:
             # Exclude compiled full-paper PDFs beside same-stem .tex
             if ext == ".pdf" and (p.parent / f"{p.stem}.tex").exists():
                 continue
-            zf.write(p, f"{root.name}/{p.relative_to(root).as_posix()}")
+            rel_posix = p.relative_to(root).as_posix()
+            arcname = f"{root.name}/{rel_posix}"
+            if rel_posix in norm_overrides:
+                ov = norm_overrides[rel_posix]
+                newline, had_bom = _detect_file_encoding_meta(p)
+                assembled = _reassemble_tex_lossless(
+                    ov.get("content", ""),
+                    preamble=ov.get("preamble", ""),
+                    postamble=ov.get("postamble", ""),
+                )
+                assembled_norm = assembled.replace("\r\n", "\n")
+                if newline == "\r\n":
+                    assembled_norm = assembled_norm.replace("\n", "\r\n")
+                zf.writestr(arcname, assembled_norm.encode("utf-8-sig" if had_bom else "utf-8"))
+            else:
+                zf.write(p, arcname)
             count += 1
     fname = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", root.name)[:36] or "latex_paper"
     return buf.getvalue(), f"{fname}_submission.zip", count

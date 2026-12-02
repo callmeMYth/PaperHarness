@@ -610,7 +610,23 @@ def load_skill_context(mode: str, section: str = "introduction") -> str:
 
 # ---------- Deterministic CJK & Academic Typography Cleaner ----------
 PROTECT_RE = re.compile(
-    r"(```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\begin\{(?:equation|align|gather|table|tabular)\*?\}[\s\S]*?\\end\{(?:equation|align|gather|table|tabular)\*?\}|\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})+)"
+    r"("
+    r"```[\s\S]*?```"
+    r"|`[^`\n]+`"
+    r"|!\[[^\]]*\]\([^)\n]+\)"
+    r"|\[[^\]]*\]\([^)\n]+\)"
+    r"|\$\$[\s\S]*?\$\$"
+    r"|\\\[[\s\S]*?\\\]"
+    r"|\\\([\s\S]*?\\\)"
+    r"|\$[^$\n]+\$"
+    r"|\\begin\{(equation|align|aligned|gather|multline|flalign|eqnarray|split|subequations|table|tabular|tabularx|figure|algorithm|algorithmic|verbatim|lstlisting|minted|tikzpicture|thebibliography)\*?\}[\s\S]*?\\end\{\2\*?\}"
+    r"|(?<!\\)%[^\n]*"
+    r"|^[ \t]*\|[^\n]*\|[ \t]*$"
+    r"|^[ \t]*#{1,6}[ \t]+(?:\d+(?:\.\d+)*\.?[ \t]+)?"
+    r"|\\(?:cite[a-zA-Z]*|ref|eqref|autoref|cref|Cref|label|includegraphics|input|include|usepackage|documentclass|bibliographystyle|bibliography|url|href|graphicspath|vspace|hspace|setlength|addtolength|newcommand|renewcommand|begin|end)\*?(?:\[[^\]]*\])*(?:\{(?:[^{}]|\{[^{}]*\})*\})*"
+    r"|\\[a-zA-Z]+\*?(?:\[[^\]]*\])*"
+    r")",
+    re.M,
 )
 
 
@@ -619,14 +635,19 @@ def clean_typography(
     mode: str = "auto",
     cjk_latin_space: bool = False,
 ) -> dict[str, Any]:
-    """Normalize punctuation and spacing while strictly preserving LaTeX, math, citations, and code.
+    """Normalize punctuation and spacing while strictly preserving LaTeX, math, comments, indentation,
+    markdown images/tables/headings, citations, and code (format-lossless processing).
 
     - Chinese context: converts stray half-width `, . ; : ? ! ( )` adjacent to CJK characters into
       full-width Chinese punctuation, strips redundant spaces between Chinese characters, and
       enforces configurable CJK-Latin spacing (`cjk_latin_space`).
-    - English context: strips double spaces, fixes space before punctuation, normalizes smart quotes
-      and non-breaking spaces, keeps `\\cite{}` / `~\\ref{}` spacing clean.
+    - English context: strips double inline spaces (preserving leading indentation), fixes space before
+      punctuation, normalizes stray full-width marks, keeps `\\cite{}` / `~\\ref{}` spacing clean.
     """
+    orig_crlf = "\r\n" in text
+    had_trailing_nl = text.endswith("\n")
+    work = text.replace("\r\n", "\n")
+
     tokens: list[str] = []
 
     def _mask(m: re.Match) -> str:
@@ -634,7 +655,7 @@ def clean_typography(
         tokens.append(m.group(0))
         return f"\uE000TOK{idx}\uE001"
 
-    masked = PROTECT_RE.sub(_mask, text)
+    masked = PROTECT_RE.sub(_mask, work)
     changes: list[str] = []
 
     cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", masked))
@@ -668,7 +689,7 @@ def clean_typography(
             changes.append(f"Trimmed spaces around {n2} Chinese punctuation marks")
         out = new_out
 
-        # 4. CJK-Latin/Digit spacing policy
+        # 4. CJK-Latin/Digit spacing policy (protect list/section numbering like `1. 引言` at line start)
         if cjk_latin_space:
             out, s1 = re.subn(r"([\u4e00-\u9fff])([A-Za-z0-9])", r"\1 \2", out)
             out, s2 = re.subn(r"([A-Za-z0-9])([\u4e00-\u9fff])", r"\1 \2", out)
@@ -676,28 +697,32 @@ def clean_typography(
                 changes.append(f"Inserted {s1 + s2} CJK–Latin readability space(s)")
         else:
             out, s1 = re.subn(r"([\u4e00-\u9fff])[ \t]+([A-Za-z0-9])", r"\1\2", out)
-            out, s2 = re.subn(r"([A-Za-z0-9])[ \t]+([\u4e00-\u9fff])", r"\1\2", out)
+            out, s2 = re.subn(r"(?<!^)(?<![\s(（])([A-Za-z0-9])[ \t]+([\u4e00-\u9fff])", r"\1\2", out)
             if s1 + s2:
                 changes.append(f"Stripped {s1 + s2} space(s) between Chinese and Latin/numbers (journal compact mode)")
     else:
-        # English academic typography
-        out, n_multi = re.subn(r" {2,}", " ", out)
+        # English academic typography (strictly preserve leading line indentation!)
+        out, n_multi = re.subn(r"(?<=\S) {2,}", " ", out)
         if n_multi:
-            changes.append(f"Collapsed {n_multi} duplicate space(s)")
-        out, n_sp = re.subn(r" +([,.;:!?])", r"\1", out)
+            changes.append(f"Collapsed {n_multi} duplicate inline space(s)")
+        out, n_sp = re.subn(r"(?<=\S) +([,.;:!?])", r"\1", out)
         if n_sp:
             changes.append(f"Removed {n_sp} stray space(s) before punctuation")
         out, n_fw = re.subn(r"[，。；：（）]", lambda m: {"，": ", ", "。": ". ", "；": "; ", "：": ": ", "（": " (", "）": ") "}[m.group(0)], out)
         if n_fw:
             changes.append(f"Converted {n_fw} stray full-width punctuation mark(s) to English ASCII")
-        out = re.sub(r" {2,}", " ", out)
+        out = re.sub(r"(?<=\S) {2,}", " ", out)
 
-    # Restore protected math/LaTeX/code blocks untouched
+    # Restore protected math/LaTeX/code/image/table/comment blocks untouched
     for idx, tok in enumerate(tokens):
         out = out.replace(f"\uE000TOK{idx}\uE001", tok)
 
-    # Clean trailing whitespace per line
-    out = "\n".join(line.rstrip() for line in out.splitlines())
+    # Clean trailing whitespace per line while preserving exact trailing newline & CRLF
+    out = "\n".join(line.rstrip(" \t") for line in out.split("\n"))
+    if had_trailing_nl and not out.endswith("\n"):
+        out += "\n"
+    if orig_crlf:
+        out = out.replace("\n", "\r\n")
 
     return {
         "detected_lang": "zh" if is_zh else "en",

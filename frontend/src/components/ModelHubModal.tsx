@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
+  Brain,
   CheckCircle2,
   Cpu,
+  Download,
   Globe,
   KeyRound,
   Layers,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   Trash2,
@@ -17,7 +20,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { I18nDict, Lang } from '../i18n';
-import { ProviderConfig, SettingsPayload } from '../types';
+import { MemoryStorePayload, ProviderConfig, SettingsPayload } from '../types';
 
 interface Props {
   open: boolean;
@@ -30,7 +33,7 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-export type TabKey = 'domestic' | 'international' | 'local' | 'routing' | 'glossary_search';
+export type TabKey = 'domestic' | 'international' | 'local' | 'routing' | 'glossary_search' | 'memory' | 'updates';
 
 export const ModelHubModal: React.FC<Props> = ({ open, initialTab, lang, t, settings, onClose, onRefresh, onNotify }) => {
   const [tab, setTab] = useState<TabKey>(initialTab || 'domestic');
@@ -59,6 +62,18 @@ export const ModelHubModal: React.FC<Props> = ({ open, initialTab, lang, t, sett
   const [newEn, setNewEn] = useState('');
   const [newZh, setNewZh] = useState('');
 
+  // 3-Layer Transparent Memory System
+  const [memoryStore, setMemoryStore] = useState<MemoryStorePayload>({ auto_extract: true, user_memories: [], paper_memories: {} });
+  const [newMemText, setNewMemText] = useState('');
+  const [newMemCat, setNewMemCat] = useState('preference');
+
+  // GitHub Incremental Hot-Patch Updater
+  const [verInfo, setVerInfo] = useState<any>(null);
+  const [updateCheckRes, setUpdateCheckRes] = useState<any>(null);
+  const [checkingUpd, setCheckingUpd] = useState(false);
+  const [applyingUpd, setApplyingUpd] = useState(false);
+  const [needsRestart, setNeedsRestart] = useState(false);
+
   useEffect(() => {
     if (open && initialTab) setTab(initialTab);
   }, [open, initialTab]);
@@ -66,6 +81,12 @@ export const ModelHubModal: React.FC<Props> = ({ open, initialTab, lang, t, sett
   useEffect(() => {
     if (open && tab === 'glossary_search') {
       api.glossaryList().then((r) => setGlossary(r.terms || [])).catch(() => {});
+    }
+    if (open && tab === 'memory') {
+      api.memoryGet().then((r) => setMemoryStore(r)).catch(() => {});
+    }
+    if (open && tab === 'updates') {
+      api.updateInfo().then(setVerInfo).catch(() => {});
     }
   }, [open, tab]);
 
@@ -226,7 +247,9 @@ export const ModelHubModal: React.FC<Props> = ({ open, initialTab, lang, t, sett
                 ['international', t.hub_intl, Globe],
                 ['local', t.hub_local, Server],
                 ['routing', t.hub_routing, Layers],
-                ['glossary_search', lang === 'zh' ? '术语与联网搜索' : 'Glossary & Search', BookOpen],
+                ['glossary_search', lang === 'zh' ? '术语与联网' : 'Glossary', BookOpen],
+                ['memory', lang === 'zh' ? '记忆管理' : 'Memory', Brain],
+                ['updates', lang === 'zh' ? '版本热更新' : 'Updates', RefreshCw],
               ] as const
             ).map(([k, label, Icon]) => (
               <button
@@ -261,7 +284,258 @@ export const ModelHubModal: React.FC<Props> = ({ open, initialTab, lang, t, sett
 
         {/* Body */}
         <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex' }}>
-          {tab === 'glossary_search' ? (
+          {tab === 'memory' ? (
+            <div className="view-fade" style={{ flex: 1, overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <div>
+                  <strong style={{ fontSize: 13.8 }}>{lang === 'zh' ? '长期科研记忆（全部保存在本机 local_data/memories.json）' : 'Local Research Memory'}</strong>
+                  <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+                    {lang === 'zh'
+                      ? '开启自动提炼后，每轮对话会自动记住你的研究方向、术语习惯、配色偏好与论文要点，随时可查看或删除。'
+                      : 'Auto-extracts durable preferences & paper summaries after each turn. Full control to edit or delete.'}
+                  </div>
+                </div>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.8, fontWeight: 600, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={memoryStore.auto_extract}
+                    onChange={async (e) => {
+                      const res = await api.memorySetAuto(e.target.checked);
+                      setMemoryStore(res.memories);
+                      onNotify(e.target.checked ? '已开启对话自动提炼记忆' : '已切换为仅手动记忆');
+                    }}
+                  />
+                  {lang === 'zh' ? '自动提炼记忆' : 'Auto-Extract'}
+                </label>
+              </div>
+
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <strong style={{ fontSize: 13 }}>{lang === 'zh' ? '手动新增一条长期记忆' : 'Add Memory'}</strong>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <select className="select" style={{ width: 126 }} value={newMemCat} onChange={(e) => setNewMemCat(e.target.value)}>
+                    <option value="preference">写作偏好</option>
+                    <option value="terminology">术语约定</option>
+                    <option value="style">绘图配色</option>
+                    <option value="research">研究方向</option>
+                  </select>
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 220 }}
+                    value={newMemText}
+                    onChange={(e) => setNewMemText(e.target.value)}
+                    placeholder={lang === 'zh' ? '例如：主攻多模态深度学习，翻译保留 Token 与 Transformer 英文…' : 'e.g. Target CVPR style, keep Token untranslated…'}
+                    onKeyDown={async (e) => {
+                      if (e.key === 'Enter' && newMemText.trim()) {
+                        const r = await api.memoryAdd(newMemText.trim(), newMemCat);
+                        setMemoryStore(r.memories);
+                        setNewMemText('');
+                      }
+                    }}
+                  />
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={async () => {
+                      if (!newMemText.trim()) return;
+                      const r = await api.memoryAdd(newMemText.trim(), newMemCat);
+                      setMemoryStore(r.memories);
+                      setNewMemText('');
+                      onNotify('已写入长期记忆');
+                    }}
+                  >
+                    <Plus size={13.5} /> {lang === 'zh' ? '记住' : 'Add'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <strong style={{ fontSize: 13 }}>
+                  {lang === 'zh' ? `个人长期偏好记忆 (${memoryStore.user_memories.length})` : `User Memories (${memoryStore.user_memories.length})`}
+                </strong>
+                {memoryStore.user_memories.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', padding: '12px 0' }}>
+                    {lang === 'zh' ? '暂无记忆。正常聊天（或说「记住：…」）后会自动出现在这里。' : 'No memories yet.'}
+                  </div>
+                ) : (
+                  memoryStore.user_memories.map((m) => (
+                    <div
+                      key={m.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '7px 10px',
+                        borderRadius: 8,
+                        background: 'var(--bg-subtle)',
+                        border: '1px solid var(--border-hairline)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <span className="badge badge-accent">{m.category}</span>
+                        <span style={{ fontSize: 12.8 }}>{m.content}</span>
+                        <span style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>{m.source === 'auto' ? '自动提炼' : '手动'}</span>
+                      </div>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        onClick={async () => {
+                          const r = await api.memoryDelete(m.id);
+                          setMemoryStore(r.memories);
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {Object.keys(memoryStore.paper_memories || {}).length > 0 && (
+                <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <strong style={{ fontSize: 13 }}>{lang === 'zh' ? '单篇论文记忆摘要' : 'Per-Paper Memory Notes'}</strong>
+                  {Object.values(memoryStore.paper_memories).map((pm) => (
+                    <div
+                      key={pm.project_id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--bg-subtle)',
+                        border: '1px solid var(--border-hairline)',
+                      }}
+                    >
+                      <div>
+                        <strong style={{ fontSize: 12.5, color: 'var(--accent)' }}>@{pm.name}</strong>
+                        <div style={{ fontSize: 12.3, color: 'var(--ink-secondary)', marginTop: 2 }}>{pm.summary}</div>
+                      </div>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        onClick={async () => {
+                          const r = await api.memoryDeletePaper(pm.project_id);
+                          setMemoryStore(r.memories);
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : tab === 'updates' ? (
+            <div className="view-fade" style={{ flex: 1, overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 15 }}>PaperHarness v{verInfo?.current_version || '2.1.0'}</strong>
+                    {verInfo?.patch_active && <span className="badge badge-sage">增量热更新已生效</span>}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 3 }}>
+                    GitHub 仓库：{verInfo?.repo || 'callmeMYth/PaperHarness'} · 平时代码/界面升级仅需下载 ~1.5 MB 增量补丁，无需重下 327 MB 完整包。
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  {verInfo?.patch_active && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={async () => {
+                        const r = await api.updateRollback();
+                        onNotify(r.note || '已回滚');
+                        setNeedsRestart(true);
+                      }}
+                    >
+                      <RotateCcw size={13} /> 回滚上一版
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={checkingUpd}
+                    onClick={async () => {
+                      setCheckingUpd(true);
+                      try {
+                        setUpdateCheckRes(await api.updateCheck());
+                      } finally {
+                        setCheckingUpd(false);
+                      }
+                    }}
+                  >
+                    {checkingUpd ? <Loader2 size={13.5} className="spin" /> : <RefreshCw size={13.5} />}
+                    {lang === 'zh' ? '检查 GitHub 新版本' : 'Check Updates'}
+                  </button>
+                </div>
+              </div>
+
+              {updateCheckRes && (
+                <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {!updateCheckRes.ok ? (
+                    <div style={{ color: 'var(--vermilion)', fontSize: 13 }}>{updateCheckRes.error}</div>
+                  ) : !updateCheckRes.has_update ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--sage)', fontWeight: 600, fontSize: 13.5 }}>
+                      <CheckCircle2 size={16} /> 当前已是最新版本（v{updateCheckRes.current_version}）
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                        <div>
+                          <strong style={{ fontSize: 14.5, color: 'var(--accent)' }}>发现新版本：{updateCheckRes.release_name}</strong>
+                          <span className="badge badge-sage" style={{ marginLeft: 8 }}>
+                            {updateCheckRes.patch_size_mb ? `增量热更新仅 ${updateCheckRes.patch_size_mb} MB` : '完整包更新'}
+                          </span>
+                        </div>
+                        {updateCheckRes.patch_url && !updateCheckRes.requires_full ? (
+                          <button
+                            className="btn btn-primary btn-sm"
+                            disabled={applyingUpd}
+                            onClick={async () => {
+                              setApplyingUpd(true);
+                              try {
+                                const r = await api.updateApply(updateCheckRes.patch_url, updateCheckRes.latest_version);
+                                if (r.ok) {
+                                  setNeedsRestart(true);
+                                  onNotify(`增量补丁 v${r.version} (${r.size_mb} MB) 安装完成，点击立即重启生效！`);
+                                  api.updateInfo().then(setVerInfo).catch(() => {});
+                                } else {
+                                  onNotify(r.error || '更新失败');
+                                }
+                              } finally {
+                                setApplyingUpd(false);
+                              }
+                            }}
+                          >
+                            {applyingUpd ? <Loader2 size={13.5} className="spin" /> : <Download size={13.5} />}
+                            {applyingUpd ? '正在下载并安装增量补丁…' : '一键增量热更新'}
+                          </button>
+                        ) : (
+                          <a className="btn btn-primary btn-sm" href={updateCheckRes.release_url} target="_blank" rel="noreferrer">
+                            <Download size={13.5} /> 前往 Releases 下载完整版
+                          </a>
+                        )}
+                      </div>
+                      {updateCheckRes.notes && (
+                        <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', whiteSpace: 'pre-wrap', background: 'var(--bg-subtle)', padding: '10px 12px', borderRadius: 8 }}>
+                          {updateCheckRes.notes}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {needsRestart && (
+                <div className="card" style={{ background: 'var(--sage-soft)', borderColor: 'var(--sage-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                  <strong style={{ color: 'var(--sage)', fontSize: 13 }}>补丁已就绪，重启软件即可立即使用新版本！</strong>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => api.updateRestart()}
+                  >
+                    立即重启 PaperHarness
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : tab === 'glossary_search' ? (
             <div className="view-fade" style={{ flex: 1, overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
               {/* Search Engine + Fluency Preferences */}
               <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -534,14 +808,14 @@ export const ModelHubModal: React.FC<Props> = ({ open, initialTab, lang, t, sett
                   </div>
                 )}
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 220px', gap: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 240px', gap: 10 }}>
                   <div>
                     <label className="field-label">{t.base_url}</label>
                     <input
                       className="input mono"
                       value={urlInput}
                       onChange={(e) => setUrlInput(e.target.value)}
-                      placeholder="https://your-relay.com/v1"
+                      placeholder="https://anyrouter.top"
                     />
                   </div>
                   <div>
@@ -551,13 +825,55 @@ export const ModelHubModal: React.FC<Props> = ({ open, initialTab, lang, t, sett
                       value={protoInput}
                       onChange={(e) => setProtoInput(e.target.value as 'openai' | 'anthropic' | 'anthropic_relay' | 'gemini_native')}
                     >
+                      <option value="anthropic_relay">{t.proto_claude_relay}</option>
                       <option value="openai">{t.proto_openai}</option>
                       <option value="anthropic">{t.proto_anthropic}</option>
-                      <option value="anthropic_relay">{t.proto_claude_relay}</option>
                       <option value="gemini_native">Gemini 原生 (/v1beta)</option>
                     </select>
                   </div>
                 </div>
+
+                {/* Live Resolved API Endpoints Preview (explicitly shows exact Claude / Gemini / OpenAI URLs!) */}
+                {(() => {
+                  const cleanBase = (urlInput || 'https://your-relay.com').trim().replace(/\/+$/, '').replace(/\/(v1beta(?:\/openai)?|v1)$/i, '');
+                  const curModel = (modelInput || 'claude-fable-5-2').trim();
+                  const isGeminiModel = protoInput === 'gemini_native' || (protoInput === 'anthropic_relay' && /gemini/i.test(curModel));
+                  const isClaudeModel = protoInput === 'anthropic' || (protoInput === 'anthropic_relay' && /claude|anthropic/i.test(curModel));
+                  const claudeUrl = `${cleanBase}/v1/messages`;
+                  const geminiUrl = `${cleanBase}/v1beta/models/${isGeminiModel ? curModel : 'gemini-4-neon'}:streamGenerateContent?alt=sse`;
+                  const openaiUrl = `${cleanBase}/v1/chat/completions`;
+                  return (
+                    <div
+                      className="card"
+                      style={{
+                        padding: '9px 12px',
+                        background: 'var(--bg-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, color: 'var(--ink-secondary)', marginBottom: 2 }}>
+                        {lang === 'zh' ? '实际调用的 API 完整链接（自动按模型匹配）' : 'Resolved API Endpoints (Auto-routed by model)'}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', color: isClaudeModel ? 'var(--accent)' : 'var(--ink-muted)', fontWeight: isClaudeModel ? 600 : 400 }}>
+                        <span style={{ flexShrink: 0, width: 82 }}>Claude 链接：</span>
+                        <code style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{claudeUrl}</code>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', color: isGeminiModel ? 'var(--accent)' : 'var(--ink-muted)', fontWeight: isGeminiModel ? 600 : 400 }}>
+                        <span style={{ flexShrink: 0, width: 82 }}>Gemini 链接：</span>
+                        <code style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{geminiUrl}</code>
+                      </div>
+                      {!isClaudeModel && !isGeminiModel && (
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', color: 'var(--accent)', fontWeight: 600 }}>
+                          <span style={{ flexShrink: 0, width: 82 }}>OpenAI 链接：</span>
+                          <code style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{openaiUrl}</code>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div>
                   <label className="field-label">{t.api_key}</label>

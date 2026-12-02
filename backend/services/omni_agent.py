@@ -7,6 +7,7 @@ optimize formulas, send images into Figure Patcher, verify citations, or ingest 
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -28,7 +29,17 @@ from backend.services.diagram_studio import (
     render_diagram_svg,
     stream_concurrent_diagram_agents,
 )
+from backend.services.framework_agents import (
+    analyze_paper_for_draft,
+    render_ai_draft_image,
+    stream_framework_agents,
+)
 from backend.services.formula_studio import analyze_formulas_and_placements
+from backend.services.state_and_memory import (
+    add_user_memory,
+    auto_distill_memories,
+    format_memories_for_prompt,
+)
 from backend.services.terminology_and_search import lookup_term_online, web_search
 from backend.services.tex_workspace import (
     load_workspace_figure_for_patcher,
@@ -54,12 +65,14 @@ When the user asks you to create, draw, plot, tabulate, polish, translate, revie
 ```
 
 Available tools and exact schemas:
-1. `draw_diagram` — Create ONE clean, zero-overlap, anti-hallucination top-venue architecture flowchart (1:1 exportable to native editable PowerPoint .pptx).
-   - Preferred Collaborative Multi-Agent PPT Mode (recommended whenever drawing from the active paper or complex architecture — runs Lead Architect -> Parallel Stage Builders -> Anti-Hallucination Edge Auditor -> Deterministic Grid Layout + VLM Self-Critique -> 1:1 PPTX):
-     `{"tool":"draw_diagram","args":{"collaborative":true,"venue_theme":"CVPR Clean Slate","layout_mode":"auto|pipeline|dual_branch|zoom_callout|sample_left","custom_colors":{"primary":"#1E3A5F","accent":"#C2410C"},"method_text":"<description or omit to use active manuscript>","concurrency":3,"generate_ai_icons":false}}`
-   - Fast Deterministic Stage-Grid Mode (when drawing a custom flowchart or redrawing an uploaded reference sketch — pass logical stages + grounded edges, NEVER guess pixel x/y):
-     `{"tool":"draw_diagram","args":{"title":"Concise Title","venue_theme":"CVPR Clean Slate","layout_mode":"pipeline|dual_branch|zoom_callout|sample_left","custom_colors":{"primary":"#1E3A5F","accent":"#C2410C"},"stages":[{"id":"s1","label":"Stage 1 · Input","nodes":[{"id":"s1_n1","label":"Short Name","sublabel":"R^(N×D)","tone":"primary|accent|sage|violet|neutral","icon":"conv_stack_3d|conv_pyramid|patch_grid|attn_grid|cross_attn|unet_trapezoid|moe_router|diffusion_steps|tensor_cube|encoder_stack|token_strip|gate_router|merge_pool|none"}]}],"edges":[{"from":"s1_n1","to":"s2_n1","label":"short","dashed":false}]}}`
-     Venue theme options: "CVPR Clean Slate", "NeurIPS Editorial", "Nature Scientific", "IEEE Classic", "Minimal Monochrome".
+1. `draw_diagram` — Create ONE publication-grade Deep Learning / SCI architecture framework diagram (100% natively editable in PowerPoint .pptx including native OMML equations, native charts, and native tables — OR fast AI image draft via Qwen-Image / GPT-Image).
+   - Preferred V3 Asymmetric Editable Framework Mode (DEFAULT for paper methodology/overview/technical-route figures — extracts FULL Method + equations + metrics, builds 3-layer Region -> Sub-Panel -> 12-block mosaic, exports 100% native editable PPTX with OMML math & charts):
+     `{"tool":"draw_diagram","args":{"mode":"framework","venue_theme":"SCI Pastel Mosaic","layout_preset":"auto|left1_right3|top2_bottom1|offset_2x2|left2_right1|left1_right2","aspect":"4:3","show_title_banner":false,"method_text":"<optional description or omit to read active manuscript>"}}`
+   - Fast AI Quick Draft Mode (when user explicitly asks for an AI-generated infographic draft via GPT-Image or Qwen-Image):
+     `{"tool":"draw_diagram","args":{"mode":"ai_draft","venue_theme":"SCI Pastel Mosaic","aspect":"4:3","provider_id":"gpt_image_relay|dashscope","model":"gpt-image-2.6|qwen-image-3.0-pro","custom_instruction":"optional extra guidance"}}`
+   - Classic Simple Stage-Grid Flowchart Mode (only when user explicitly wants a minimal classic box-and-arrow flowchart):
+     `{"tool":"draw_diagram","args":{"mode":"classic","title":"Concise Title","venue_theme":"CVPR Clean Slate","layout_mode":"pipeline|dual_branch|zoom_callout|sample_left","stages":[{"id":"s1","label":"Stage 1 · Input","nodes":[{"id":"s1_n1","label":"Short Name","sublabel":"R^(N×D)","tone":"primary","icon":"encoder_stack"}]}],"edges":[{"from":"s1_n1","to":"s2_n1","label":"short","dashed":false}]}}`
+     Venue theme options: "SCI Pastel Mosaic", "CVPR Clean Slate", "NeurIPS Editorial", "Nature Scientific", "IEEE Classic", "Minimal Monochrome".
 
 1b. `refine_diagram` — Surgically tweak the active diagram's style, custom hex colors, node labels/icons (e.g. changing an encoder to `conv_stack_3d` or `conv_pyramid`), or embed a workspace figure into a node!
    `{"tool":"refine_diagram","args":{"venue_theme":"Nature Scientific","custom_colors":{"primary":"#0F4C5C","accent":"#D97706"},"node_updates":[{"match":"Encoder","label":"optional new label","tone":"primary","icon":"conv_stack_3d","workspace_figure":"optional figures/img.png"}]}}`
@@ -70,10 +83,10 @@ Available tools and exact schemas:
 3. `build_table` — Build a publication LaTeX `booktabs` + Word three-line table (auto-bolds best & underlines second-best).
    `{"tool":"build_table","args":{"csv_text":"Method,Acc,GFLOPs\\n...","caption":"...","label":"tab:results","lower_is_better":["GFLOPs"],"decimals":1}}`
 
-4. `edit_manuscript` — Polish, translate, peer-review, mimic venue style, clean Chinese/English punctuation, or propose Accept/Reject diffs on the active manuscript.
-   - Run academic harness mode: `{"tool":"edit_manuscript","args":{"action":"polish|zh2en|en2zh|mimic|review","instruction":"..."}}`
+4. `edit_manuscript` — Polish (STRICTLY sentence-by-sentence & section-by-section, NEVER rewriting the whole paper in one shot!), translate, peer-review, mimic venue style, clean Chinese/English punctuation, or propose Accept/Reject sentence diffs on the active manuscript.
+   - Run academic harness mode (for `polish`, always scope to one section at a time using optional `section_name` or `section_index`, returning sentence-by-sentence suggestion cards so the author reviews every sentence and avoids incoherent prose): `{"tool":"edit_manuscript","args":{"action":"polish|zh2en|en2zh|mimic|review","section_name":"optional section title e.g. Introduction","section_index":0,"instruction":"..."}}`
    - Clean CJK/English punctuation & extra spaces: `{"tool":"edit_manuscript","args":{"action":"clean_typography"}}`
-   - Direct diff cards: `{"tool":"edit_manuscript","args":{"action":"propose_edits","edits":[{"original":"exact text","revised":"improved text","tag":"表达","reason":"中文理由"}]}}`
+   - Direct sentence diff cards (STRICTLY 1 sentence per card, NEVER whole-paragraph or whole-paper rewrites; MUST preserve exact document format: keep heading prefixes `## ` / `\\section{}`, inline formatting, `![Figure](...)`, table pipes, math, and paragraph boundaries intact; NEVER mix Markdown into LaTeX or LaTeX text commands into Word): `{"tool":"edit_manuscript","args":{"action":"propose_edits","edits":[{"location":"P1·S1","original":"exact single sentence","revised":"improved sentence","tag":"表达","reason":"中文理由与上下文衔接说明"}]}}`
 
 5. `optimize_formulas` — Analyze equations, detect symbol inconsistency, and open Interactive Formula Placement Studio.
    `{"tool":"optimize_formulas","args":{}}`
@@ -90,7 +103,10 @@ Available tools and exact schemas:
 9. `lookup_term` — Search online for authoritative Chinese academic translations of an unfamiliar English term/phrase (especially multimodal DL terms) and suggest 2-3 grounded candidates.
    `{"tool":"lookup_term","args":{"term":"token pruning","domain":"多模态深度学习"}}`
 
-10. `switch_studio` — Navigate the workbench to any studio: `"manuscript"|"charts"|"diagrams"|"patcher"|"citations"`.
+10. `save_memory` — Save a durable user preference, terminology rule, or research fact into long-term local memory (use whenever user says "记住..." / "以后默认...").
+    `{"tool":"save_memory","args":{"content":"concise Chinese preference or rule","category":"preference|terminology|style|research"}}`
+
+11. `switch_studio` — Navigate the workbench to any studio: `"manuscript"|"charts"|"diagrams"|"patcher"|"citations"`.
 
 Strict rules:
 - If the user asks a pure question (e.g. explaining an uploaded paper figure or answering a writing question), answer directly without invoking unnecessary tools.
@@ -135,12 +151,104 @@ async def _execute_tool(
     title = str(context.get("title") or "PaperHarness")
     venue = str(context.get("venue") or "CVPR / ICCV")
     bibtex = str(context.get("bibtex") or "")
+    # If the user explicitly @-referenced a single paper workspace in this turn, bind tools to that cited paper!
+    ref_papers = context.get("referenced_papers") if isinstance(context.get("referenced_papers"), list) else []
+    if len(ref_papers) == 1 and isinstance(ref_papers[0], dict):
+        rp = ref_papers[0]
+        if rp.get("content"):
+            manuscript = str(rp["content"])
+        if rp.get("title"):
+            title = str(rp["title"])
+        if rp.get("venue"):
+            venue = str(rp["venue"])
+        if rp.get("bibtex"):
+            bibtex = str(rp["bibtex"])
 
     if tool == "draw_diagram":
-        theme = str(args.get("venue_theme") or "CVPR Clean Slate")
+        mode = str(args.get("mode") or ("classic" if isinstance(args.get("stages"), list) and args["stages"] else "framework"))
+        theme = str(args.get("venue_theme") or ("SCI Pastel Mosaic" if mode in ("framework", "ai_draft") else "CVPR Clean Slate"))
         lmode = str(args.get("layout_mode") or "auto")
         ccols = args.get("custom_colors") if isinstance(args.get("custom_colors"), dict) else None
-        # Fast deterministic stage-grid mode (zero pixel guessing!)
+        ws_figs = [str(f) for f in ((context.get("latex_workspace") or {}).get("figures") or [])]
+
+        # Track A: Fast AI Draft Mode (Part A-C prompt -> GPT-Image / Qwen-Image)
+        if mode == "ai_draft":
+            method_txt = str(args.get("method_text") or manuscript or title)
+            yield {"type": "tool_start", "tool": "draw_diagram", "label": "正在解析论文全文并生成非对称科研框架图提示词 (Part A-C)..."}
+            analyzed = await analyze_paper_for_draft(
+                method_text=method_txt,
+                aspect=str(args.get("aspect") or "4:3"),
+                include_title_banner=bool(args.get("show_title_banner", False)),
+                include_footer=bool(args.get("show_footer_legend", False)),
+                venue_theme=theme,
+                custom_instruction=str(args.get("custom_instruction") or ""),
+                workspace_figures=ws_figs,
+            )
+            if not analyzed.get("ok"):
+                yield {"type": "tool_result", "tool": "draw_diagram", "summary": analyzed.get("message") or "草图提示词生成失败", "error": True}
+                return
+            pid = args.get("provider_id")
+            mdl = args.get("model")
+            yield {"type": "tool_start", "tool": "draw_diagram", "label": f"正在调用生图模型 ({mdl or '默认生图模型'}) 渲染高密度框架草图..."}
+            rendered = await render_ai_draft_image(
+                prompt=analyzed["part_c_prompt"],
+                provider_id=pid,
+                model=mdl,
+                aspect=str(args.get("aspect") or "4:3"),
+                use_builtin_style_ref=True,
+            )
+            if rendered.get("ok") and rendered.get("b64"):
+                yield {
+                    "type": "tool_result",
+                    "tool": "draw_diagram",
+                    "summary": f"已通过 {rendered.get('model', 'AI 生图')} 生成《{analyzed.get('title', title)}》非对称框架草图（{analyzed.get('region_count')} 大区 · {analyzed.get('layout_strategy')}）。可在「流程图工作台 → AI 快速草图」查看/微调提示词，或一键转为 100% 可编辑 PPTX。",
+                    "preview_png_b64": rendered["b64"],
+                    "target_studio": "diagrams",
+                }
+            else:
+                yield {"type": "tool_result", "tool": "draw_diagram", "summary": f"生图调用失败：{rendered.get('reason', '未知错误')}", "error": True}
+            return
+
+        # Track B (Default Flagship): V3 100% Native Editable Asymmetric Framework Engine
+        if mode == "framework" and not isinstance(args.get("blueprint"), dict):
+            method_txt = str(args.get("method_text") or manuscript or title)
+            yield {"type": "tool_start", "tool": "draw_diagram", "label": "正在启动 V3 科研框架图引擎（全文 Method 提取 → 非对称拼图 → 原生 OMML 公式 & 图表 PPTX）..."}
+            final_cand = None
+            audit_note = ""
+            async for ev in stream_framework_agents(
+                method_text=method_txt,
+                venue_theme=theme,
+                layout_preset=str(args.get("layout_preset") or "auto"),
+                aspect=str(args.get("aspect") or "4:3"),
+                custom_colors=ccols,
+                show_title_banner=bool(args.get("show_title_banner", False)),
+                show_footer_legend=bool(args.get("show_footer_legend", False)),
+                generate_cell_illustrations=bool(args.get("generate_cell_illustrations", False)),
+                workspace_figures=ws_figs,
+            ):
+                if ev.get("type") == "worker_done":
+                    yield {"type": "tool_start", "tool": "draw_diagram", "label": f"✓ {ev.get('name', '')}"}
+                elif ev.get("type") == "candidate":
+                    final_cand = ev
+                    audit_note = str(ev.get("audit_note") or "")
+            if final_cand:
+                best = final_cand["blueprint"]
+                svg = final_cand.get("svg") or render_diagram_svg(best)
+                yield {"type": "ui_action", "action": "load_diagram", "studio": "diagrams", "blueprint": best}
+                yield {
+                    "type": "tool_result",
+                    "tool": "draw_diagram",
+                    "summary": f"已绘成 V3 非对称可编辑框架图《{best.get('title', title)}》（{final_cand.get('region_count', 0)} 大区 · {final_cand.get('panel_count', 0)} 子面板 · 全部形状/OMML公式/图表 1:1 原生可编辑导出 .pptx）"
+                    + (f" · {audit_note}" if audit_note else ""),
+                    "preview_svg": svg,
+                    "blueprint": best,
+                    "target_studio": "diagrams",
+                }
+            else:
+                yield {"type": "tool_result", "tool": "draw_diagram", "summary": "V3 框架图生成未完成，请重试或补充方法描述。"}
+            return
+
+        # Classic Fast deterministic stage-grid mode (zero pixel guessing!)
         if isinstance(args.get("stages"), list) and args["stages"] and not args.get("collaborative"):
             yield {"type": "tool_start", "tool": "draw_diagram", "label": "正在运行确定性网格排版与无碰撞通道布线..."}
             bp = compute_clean_grid_layout(
@@ -356,18 +464,23 @@ async def _execute_tool(
             return
 
         if action == "propose_edits" and isinstance(args.get("edits"), list) and args["edits"]:
-            cards = [
-                {
+            cards = []
+            for i, it in enumerate(args["edits"], 1):
+                if not isinstance(it, dict) or not it.get("original"):
+                    continue
+                orig = str(it.get("original", "")).strip()
+                rev = str(it.get("revised", orig)).strip()
+                is_keep = str(it.get("action", "")).lower() == "keep" or rev == orig
+                cards.append({
                     "id": f"omni-edit-{i}",
-                    "original": str(it.get("original", "")).strip(),
-                    "revised": str(it.get("revised", "")).strip(),
-                    "tag": str(it.get("tag", "表达")),
+                    "location": str(it.get("location", "")).strip(),
+                    "original": orig,
+                    "revised": orig if is_keep else rev,
+                    "tag": str(it.get("tag", "原句地道" if is_keep else "表达")),
                     "reason": str(it.get("reason", "")),
-                    "status": "pending",
-                }
-                for i, it in enumerate(args["edits"], 1)
-                if it.get("original") and it.get("revised")
-            ]
+                    "keep": is_keep,
+                    "status": "keep" if is_keep else "pending",
+                })
             yield {"type": "ui_action", "action": "push_edits", "studio": "manuscript", "edits": cards}
             yield {
                 "type": "tool_result",
@@ -385,17 +498,46 @@ async def _execute_tool(
             yield {"type": "tool_start", "tool": "edit_manuscript", "label": f"正在调用学术引擎执行 {action} 并检索 3,000 篇母语语料..."}
             edits_collected: list[dict[str, Any]] = []
             text_chunks: list[str] = []
-            async for ev in stream_academic_agent(mode=action, text=target_text, instruction=str(args.get("instruction") or ""), venue=venue):
+            polish_scope: dict[str, Any] | None = None
+            src_type = str(context.get("source_type") or "auto")
+            sec_idx = args.get("section_index")
+            sec_idx_int = int(sec_idx) if isinstance(sec_idx, (int, float)) else None
+            sec_name = str(args.get("section_name") or "").strip() or None
+            async for ev in stream_academic_agent(
+                mode=action,
+                text=target_text,
+                instruction=str(args.get("instruction") or ""),
+                venue=venue,
+                source_type=src_type,
+                section_index=sec_idx_int,
+                section_name=sec_name,
+            ):
                 if ev.get("type") == "token":
                     text_chunks.append(ev.get("text", ""))
+                elif ev.get("type") == "polish_scope":
+                    polish_scope = ev
                 elif ev.get("type") == "edits":
                     edits_collected = ev.get("edits", [])
             if edits_collected:
-                yield {"type": "ui_action", "action": "push_edits", "studio": "manuscript", "edits": edits_collected, "stream_text": "".join(text_chunks)}
+                suggest_cnt = sum(1 for c in edits_collected if not c.get("keep"))
+                keep_cnt = sum(1 for c in edits_collected if c.get("keep"))
+                scope_note = (
+                    f"（当前范围：{polish_scope['current_section']}，第 {polish_scope['section_index'] + 1}/{polish_scope['total_sections']} 节，审阅完后可继续下一节）"
+                    if polish_scope
+                    else ""
+                )
+                yield {
+                    "type": "ui_action",
+                    "action": "push_edits",
+                    "studio": "manuscript",
+                    "edits": edits_collected,
+                    "stream_text": "".join(text_chunks),
+                    "polish_scope": polish_scope,
+                }
                 yield {
                     "type": "tool_result",
                     "tool": "edit_manuscript",
-                    "summary": f"学术引擎 ({action}) 已生成 {len(edits_collected)} 条可逐句审核的修改建议，已推送至论文工作台。",
+                    "summary": f"学术引擎 ({action}) 已逐句审校 {len(edits_collected)} 句（建议修改 {suggest_cnt} 句 · 原句地道建议保留 {keep_cnt} 句）{scope_note}，可在右侧逐句微调并点击「采纳」。",
                     "target_studio": "manuscript",
                 }
             else:
@@ -512,6 +654,18 @@ async def _execute_tool(
         }
         return
 
+    if tool == "save_memory":
+        content = str(args.get("content") or "").strip()
+        cat = str(args.get("category") or "preference")
+        yield {"type": "tool_start", "tool": "save_memory", "label": "正在写入长期记忆库..."}
+        res = add_user_memory(content, category=cat, source="manual")
+        yield {
+            "type": "tool_result",
+            "tool": "save_memory",
+            "summary": f"已永久记住：{content}" if res.get("ok") else "记忆内容为空，未保存",
+        }
+        return
+
     if tool == "switch_studio":
         st = str(args.get("studio") or "manuscript")
         if st in ("manuscript", "charts", "diagrams", "patcher", "citations"):
@@ -553,6 +707,35 @@ async def stream_omni_chat(
             f"Workspace TeX Files: {tex_list or '(none)'}\n"
             f"Workspace Figures (can be loaded via patch_figure_text workspace_figure): {fig_list or '(none)'}\n"
         )
+
+    # Multi-paper workspace @references explicitly cited by the user in this message
+    ref_papers = ctx.get("referenced_papers") if isinstance(ctx.get("referenced_papers"), list) else []
+    all_projects = ctx.get("all_projects") if isinstance(ctx.get("all_projects"), list) else []
+    ref_block = ""
+    if all_projects:
+        proj_lines = [f"- @{p.get('name', 'Paper')} ({p.get('kind', 'doc')} · {p.get('words', 0)} words)" for p in all_projects[:12]]
+        ref_block += "Available Imported Paper Workspaces:\n" + "\n".join(proj_lines) + "\n"
+    if ref_papers:
+        per_limit = 9000 if len(ref_papers) == 1 else max(2800, 12000 // len(ref_papers))
+        ref_parts: list[str] = []
+        for idx, rp in enumerate(ref_papers[:6], 1):
+            r_name = rp.get("name") or rp.get("title") or f"Paper {idx}"
+            r_title = rp.get("title") or r_name
+            r_venue = rp.get("venue") or ""
+            r_figs = ", ".join(rp.get("figures") or [])[:300]
+            r_content = str(rp.get("content") or "")[:per_limit]
+            ref_parts.append(
+                f"=== [@{r_name}] Title: {r_title} | Venue: {r_venue} ==="
+                + (f"\nFigures: {r_figs}" if r_figs else "")
+                + f"\nContent:\n\"\"\"\n{r_content}\n\"\"\""
+            )
+        ref_block += "\n--- User Explicitly @-Referenced Paper Workspaces (READ CAREFULLY & PRIORITIZE) ---\n" + "\n\n".join(ref_parts) + "\n"
+
+    # Inject persisted 3-layer research memories (User preferences + Paper summaries)
+    active_pid = str(ctx.get("active_project_id") or "")
+    ref_ids = [str(rp.get("id") or "") for rp in ref_papers if isinstance(rp, dict) and rp.get("id")]
+    memory_block = format_memories_for_prompt(active_project_id=active_pid, referenced_ids=ref_ids)
+
     # If draw_diagram requested a specific workspace .tex file, allow helper access transparently
     _ = read_workspace_text_file
     system_prompt = (
@@ -562,7 +745,9 @@ async def stream_omni_chat(
         + f"Paper Title: {ctx.get('title', 'Untitled')}\n"
         + f"Target Venue: {ctx.get('venue', 'CVPR / ICCV')}\n"
         + f"Attached Images in Conversation: {len(all_images)}\n"
+        + (f"\n--- Persisted Research Memory ---\n{memory_block}" if memory_block else "")
         + ws_summary
+        + ref_block
         + (f"Active Manuscript Excerpt:\n\"\"\"\n{manuscript_snippet}\n\"\"\"\n" if manuscript_snippet.strip() else "Active Manuscript: (empty)\n")
     )
 
@@ -628,5 +813,17 @@ async def stream_omni_chat(
                 yield evt
         except Exception as e:
             yield {"type": "tool_result", "tool": call["tool"], "summary": f"工具执行失败：{e}", "error": True}
+
+    # Non-blocking background auto-distillation of durable user preferences / paper memory
+    last_user_msg = next((str(m.get("content") or "") for m in reversed(recent_msgs) if m.get("role") == "user"), "")
+    if last_user_msg and full_text.strip():
+        asyncio.create_task(
+            auto_distill_memories(
+                user_text=last_user_msg,
+                assistant_text=full_text,
+                active_project_id=active_pid,
+                active_project_name=str(ctx.get("title") or ""),
+            )
+        )
 
     yield {"type": "done", "provider": prov["name"], "model": model, "tools_executed": len(tool_calls)}

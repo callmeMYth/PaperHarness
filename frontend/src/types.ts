@@ -1,5 +1,39 @@
 export type StudioId = 'manuscript' | 'charts' | 'diagrams' | 'patcher' | 'citations';
 
+export interface TexWorkspaceInfo {
+  root_dir: string;
+  project_name: string;
+  main_tex: string;
+  active_file: string;
+  compiled_pdf?: string;
+  compiled_pdf_pages?: number;
+  tex_files: Array<{ rel: string; name: string; size_kb: number; is_entry: boolean }>;
+  bib_files: Array<{ rel: string; name: string; size_kb: number }>;
+  figures: Array<{ rel: string; name: string; ext: string; size_kb: number }>;
+  data_files: Array<{ rel: string; name: string; size_kb: number }>;
+}
+
+export interface PaperProject {
+  id: string;
+  name: string;
+  kind: 'latex_dir' | 'tex' | 'docx' | 'pdf' | 'md' | 'sample';
+  title: string;
+  author?: string;
+  content: string;
+  originalContent: string;
+  preamble: string;
+  postamble?: string;
+  venue: string;
+  bibtex: string;
+  sourcePath?: string;
+  sourceFilename?: string;
+  sourceDocId?: string;
+  pdfDocId?: string;
+  pdfPageCount?: number;
+  texWorkspace?: TexWorkspaceInfo | null;
+  updatedAt: number;
+}
+
 export interface ProviderConfig {
   id: string;
   name: string;
@@ -37,11 +71,13 @@ export interface SettingsPayload {
 
 export interface EditCard {
   id: string;
+  location?: string;
   original: string;
   revised: string;
   tag: string;
   reason: string;
-  status: 'pending' | 'accepted' | 'rejected';
+  keep?: boolean;
+  status: 'pending' | 'accepted' | 'rejected' | 'keep';
 }
 
 export interface OutlineItem {
@@ -59,6 +95,10 @@ export interface FormulaBlock {
   number?: number;
   label?: string;
   latex?: string;
+  orig_latex?: string;
+  orig_env?: string;
+  wrapped_aligned?: boolean;
+  raw?: string;
 }
 
 export interface FormulaRecommendation {
@@ -72,10 +112,111 @@ export interface FormulaRecommendation {
   suggested_where: string;
 }
 
-export interface DiagramBlueprint {
+export interface SavedDiagramItem {
+  id: string;
   title: string;
+  projectId?: string;
+  updatedAt: number;
+  blueprint: DiagramBlueprint;
+}
+
+export interface UserMemoryItem {
+  id: string;
+  content: string;
+  category: string;
+  source?: 'auto' | 'manual';
+  updatedAt: number;
+}
+
+export interface PaperMemoryItem {
+  project_id: string;
+  name: string;
+  summary: string;
+  updatedAt: number;
+}
+
+export interface MemoryStorePayload {
+  auto_extract: boolean;
+  user_memories: UserMemoryItem[];
+  paper_memories: Record<string, PaperMemoryItem>;
+}
+
+export interface FrameworkBlock {
+  id: string;
+  kind:
+    | 'icon_grid'
+    | 'flow_chain'
+    | 'equation_box'
+    | 'bullet_list'
+    | 'checklist'
+    | 'metric_cards'
+    | 'tensor_arch'
+    | 'matrix_grid'
+    | 'mini_graph'
+    | 'mini_chart'
+    | 'table_mini'
+    | 'illustration';
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  tone?: string;
+  [key: string]: any;
+}
+
+export interface FrameworkPanel {
+  id: string;
+  code: string;
+  title: string;
+  header_tone: string;
+  row?: number;
+  width_weight?: number;
+  side_by_side?: boolean;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  blocks: FrameworkBlock[];
+}
+
+export interface FrameworkRegion {
+  id: string;
+  badge: string;
+  title: string;
+  weight?: number;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  panels: FrameworkPanel[];
+}
+
+export interface FrameworkConnector {
+  from: string;
+  to: string;
+  label?: string;
+  style?: 'main' | 'dashed' | 'feedback';
+  color?: string;
+}
+
+export interface ImageModelOption {
+  provider_id: string;
+  provider_name: string;
+  model: string;
+  active: string;
+}
+
+export interface DiagramBlueprint {
+  schema_version?: 'framework_v3' | 'classic';
+  title: string;
+  subtitle?: string;
+  show_title_banner?: boolean;
+  show_footer_legend?: boolean;
+  legend_items?: string[];
   venue_theme: string;
   layout_mode?: string;
+  layout_preset?: string;
+  aspect?: string;
   custom_colors?: Record<string, string>;
   width: number;
   height: number;
@@ -95,6 +236,8 @@ export interface DiagramBlueprint {
     ai_image_b64?: string;
   }>;
   edges: Array<{ from: string; to: string; label: string; dashed: boolean }>;
+  regions?: FrameworkRegion[];
+  connectors?: FrameworkConnector[];
 }
 
 export interface CorpusPack {

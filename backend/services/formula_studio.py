@@ -13,31 +13,79 @@ from collections import defaultdict
 from typing import Any
 
 EQ_BLOCK_RE = re.compile(
-    r"(\\begin\{(?:equation|align)\*?\}([\s\S]*?)\\end\{(?:equation|align)\*?\}|\$\$([\s\S]*?)\$\$)",
+    r"(\\begin\{(equation|align|gather|multline)\*?\}([\s\S]*?)\\end\{\2\*?\}|\\\[([\s\S]*?)\\\]|\$\$([\s\S]*?)\$\$)",
     re.S,
 )
-INLINE_MATH_RE = re.compile(r"(?<!\$)\$([^$\n]{1,120})\$(?!\$)")
+INLINE_MATH_RE = re.compile(r"(?<!\$)\$([^$\n]{1,160})\$(?!\$)")
+_LATEX_ENV_PROTECT_RE = re.compile(
+    r"\\begin\{(figure\*?|table\*?|abstract|itemize|enumerate|algorithm\*?)\}[\s\S]*?\\end\{\1\}",
+    re.S,
+)
 
 
 def split_paragraphs_preserving_blocks(text: str) -> list[dict[str, Any]]:
-    """Split manuscript into addressable blocks (headings, prose paragraphs, display equations)."""
-    # Ensure LaTeX section commands and Markdown headings are always separated as standalone blocks
+    """Split manuscript into addressable blocks (headings, figures/tables, prose paragraphs, display equations)."""
+    src = text.strip()
+    if not src:
+        return []
+
+    # 1. Protect multi-line environments (figure*, table*, abstract, lists) so internal blank lines don't split them in half!
+    protected: list[str] = []
+
+    def _stash_env(m: re.Match) -> str:
+        idx = len(protected)
+        protected.append(m.group(0).strip())
+        return f"\n\n@@PH_ENV_{idx}@@\n\n"
+
+    normalized = _LATEX_ENV_PROTECT_RE.sub(_stash_env, src)
+
+    # 2. Separate LaTeX section commands EVEN when prose immediately follows on the same line (e.g. `\section{Introduction}Cantaloupe...`)
+    #    Also keep an immediately following `\label{...}` attached to the heading block for cross-reference resolution!
     normalized = re.sub(
-        r"(\\(?:sub)*section\*?\{(?:[^{}]|\{[^{}]*\})*\})\s*\n(?!\n)",
-        r"\1\n\n",
-        text.strip(),
+        r"(?m)(?:^|\n)\s*(\\(?:sub)*section\*?\{(?:[^{}]|\{[^{}]*\})*\}(?:\s*\\label\{[^}]+\})?)\s*",
+        r"\n\n\1\n\n",
+        normalized,
     )
     normalized = re.sub(r"^(#{1,4}\s+.+)\n(?!\n)", r"\1\n\n", normalized, flags=re.M)
     raw_blocks = [b.strip() for b in re.split(r"\n\s*\n", normalized) if b.strip()]
+
+    # Restore stashed environments
+    restored_blocks: list[str] = []
+    for rb in raw_blocks:
+        m_env = re.fullmatch(r"@@PH_ENV_(\d+)@@", rb)
+        if m_env:
+            restored_blocks.append(protected[int(m_env.group(1))])
+        else:
+            restored_blocks.append(re.sub(r"@@PH_ENV_(\d+)@@", lambda m: protected[int(m.group(1))], rb))
+
     blocks: list[dict[str, Any]] = []
     eq_counter = 0
 
-    for raw in raw_blocks:
-        # Check if a display equation is embedded inside a paragraph
+    for raw in restored_blocks:
+        # Headings (LaTeX or Markdown, optionally with attached \label{...})
+        m_tex_h = re.match(r"^(\\(?:sub)*section\*?\{(?:[^{}]|\{[^{}]*\})*\})(?:\s*\\label\{([^}]+)\})?$", raw)
+        if m_tex_h:
+            blocks.append({
+                "id": f"blk-{len(blocks)}",
+                "kind": "heading",
+                "text": m_tex_h.group(1),
+                "label": m_tex_h.group(2) or "",
+                "raw": raw,
+            })
+            continue
+        if re.match(r"^#{1,4}\s+[^\n]+$", raw):
+            blocks.append({"id": f"blk-{len(blocks)}", "kind": "heading", "text": raw, "raw": raw})
+            continue
+
+        # Keep figure / table / abstract / list blocks intact without breaking equations inside captions
+        if re.match(r"^\\begin\{(?:figure\*?|table\*?|abstract|itemize|enumerate|algorithm\*?)\}", raw):
+            blocks.append({"id": f"blk-{len(blocks)}", "kind": "paragraph", "text": raw})
+            continue
+
+        # Check if display equations are embedded inside a paragraph
         eq_matches = list(EQ_BLOCK_RE.finditer(raw))
         if not eq_matches:
-            is_head = bool(re.match(r"^(?:\\(?:sub)*section\*?\{(?:[^{}]|\{[^{}]*\})*\}|#{1,4}\s+[^\n]+)$", raw))
-            blocks.append({"id": f"blk-{len(blocks)}", "kind": "heading" if is_head else "paragraph", "text": raw})
+            blocks.append({"id": f"blk-{len(blocks)}", "kind": "paragraph", "text": raw})
             continue
 
         pos = 0
@@ -45,19 +93,36 @@ def split_paragraphs_preserving_blocks(text: str) -> list[dict[str, Any]]:
             before = raw[pos : m.start()].strip()
             if before:
                 blocks.append({"id": f"blk-{len(blocks)}", "kind": "paragraph", "text": before})
-            eq_counter += 1
-            body = (m.group(2) if m.group(2) is not None else m.group(3) or "").strip()
+            full_tok = m.group(0)
+            env_name = m.group(2) or ""
+            is_unnumbered = full_tok.startswith(f"\\begin{{{env_name}*}}") if env_name else False
+            if env_name:
+                orig_env = f"{env_name}*" if is_unnumbered else env_name
+            elif full_tok.startswith(r"\["):
+                orig_env = "bracket"
+            else:
+                orig_env = "dollar"
+            body = (m.group(3) if m.group(3) is not None else (m.group(4) if m.group(4) is not None else m.group(5) or "")).strip()
             lbl_m = re.search(r"\\label\{([^}]+)\}", body)
-            label = lbl_m.group(1) if lbl_m else f"eq:auto_{eq_counter}"
+            if not is_unnumbered:
+                eq_counter += 1
+            label = lbl_m.group(1) if lbl_m else ("" if is_unnumbered else f"eq:auto_{eq_counter}")
             clean_latex = re.sub(r"\\label\{[^}]+\}", "", body).strip()
+            wrapped_aligned = False
+            if env_name in ("align", "gather", "multline") and "\\begin{aligned}" not in clean_latex:
+                clean_latex = f"\\begin{{aligned}}\n{clean_latex}\n\\end{{aligned}}"
+                wrapped_aligned = True
             blocks.append({
-                "id": f"eq-{eq_counter}",
+                "id": f"eq-{len(blocks)}",
                 "kind": "equation",
                 "display": True,
-                "number": eq_counter,
+                "number": None if is_unnumbered else eq_counter,
                 "label": label,
                 "latex": clean_latex,
-                "raw": m.group(0),
+                "orig_latex": clean_latex,
+                "orig_env": orig_env,
+                "wrapped_aligned": wrapped_aligned,
+                "raw": full_tok,
             })
             pos = m.end()
         after = raw[pos:].strip()
@@ -138,11 +203,26 @@ def rebuild_manuscript_from_blocks(
     blocks: list[dict[str, Any]],
     sync_refs: bool = True,
     lang: str = "en",
+    source_type: str = "auto",
 ) -> dict[str, Any]:
-    """Reassemble manuscript after user manually moves/inserts/toggles equations, syncing punctuation & numbering."""
+    """Reassemble manuscript after user manually moves/inserts/toggles equations while strictly preserving
+    original document format (Word/Markdown `$$...$$` vs LaTeX `\\begin{...}`, original equation environments,
+    and section `\\label{...}`)."""
     out_parts: list[str] = []
     eq_num = 0
     old_to_new: dict[int, int] = {}
+
+    # Infer whether this manuscript uses Markdown/Word format (`$$...$$`) vs LaTeX (`\begin{equation}`)
+    if source_type in ("docx", "markdown", "md", "pdf"):
+        use_dollar_math = True
+    elif source_type in ("latex", "tex", "latex_dir"):
+        use_dollar_math = False
+    else:
+        has_tex_struct = any(
+            re.search(r"\\(?:section|subsection|begin\{equation|begin\{align)", str(b.get("text") or b.get("raw") or ""))
+            for b in blocks
+        )
+        use_dollar_math = not has_tex_struct
 
     for i, blk in enumerate(blocks):
         kind = blk.get("kind", "paragraph")
@@ -152,24 +232,56 @@ def rebuild_manuscript_from_blocks(
             if isinstance(old_n, int):
                 old_to_new[old_n] = eq_num
             latex = (blk.get("latex") or "").strip()
+            orig_latex = (blk.get("orig_latex") or "").strip()
+            orig_env = str(blk.get("orig_env") or "")
+            raw_orig = str(blk.get("raw") or "").strip()
             label = blk.get("label") or f"eq:eq_{eq_num}"
             is_display = blk.get("display", True)
 
-            # Smart trailing punctuation based on next paragraph starting with "where" / "其中"
-            next_txt = blocks[i + 1].get("text", "").lstrip() if i + 1 < len(blocks) else ""
-            follows_where = bool(re.match(r"^(where\b|其中)", next_txt, re.I))
-            clean_body = re.sub(r"[.,，。]\s*$", "", latex)
-            punct = "," if follows_where else "."
-
             if is_display:
-                eq_str = f"\\begin{{equation}}\n{clean_body}{punct}\n\\label{{{label}}}\n\\end{{equation}}"
-                out_parts.append(eq_str)
+                # Preserve untouched equations 100% verbatim (keeps exact align/equation*/\[...\]/$$...$$ & punctuation!)
+                if raw_orig and orig_latex and latex == orig_latex:
+                    out_parts.append(raw_orig)
+                    continue
+
+                inner_body = latex
+                if blk.get("wrapped_aligned"):
+                    m_al = re.fullmatch(r"\\begin\{aligned\}\s*([\s\S]*?)\s*\\end\{aligned\}", inner_body)
+                    if m_al:
+                        inner_body = m_al.group(1).strip()
+
+                if use_dollar_math or orig_env == "dollar":
+                    out_parts.append(f"$$\n{inner_body}\n$$")
+                elif orig_env == "bracket":
+                    out_parts.append(f"\\[\n{inner_body}\n\\]")
+                elif orig_env in ("equation*", "align", "align*", "gather", "gather*", "multline", "multline*"):
+                    lbl_line = f"\n\\label{{{label}}}" if (label and not orig_env.endswith("*") and not label.startswith("eq:auto_")) else ""
+                    out_parts.append(f"\\begin{{{orig_env}}}\n{inner_body}{lbl_line}\n\\end{{{orig_env}}}")
+                else:
+                    # Smart trailing punctuation for new LaTeX equation based on next paragraph starting with "where" / "其中"
+                    next_txt = blocks[i + 1].get("text", "").lstrip() if i + 1 < len(blocks) else ""
+                    follows_where = bool(re.match(r"^(where\b|其中)", next_txt, re.I))
+                    clean_body = re.sub(r"[.,，。]\s*$", "", inner_body)
+                    punct = "," if follows_where else "."
+                    eq_str = f"\\begin{{equation}}\n{clean_body}{punct}\n\\label{{{label}}}\n\\end{{equation}}"
+                    out_parts.append(eq_str)
             else:
+                clean_body = re.sub(r"[.,，。]\s*$", "", latex)
                 # Attach inline formula gracefully to previous paragraph
                 if out_parts:
                     out_parts[-1] = out_parts[-1].rstrip() + f" ${clean_body}$"
                 else:
                     out_parts.append(f"${clean_body}$")
+        elif kind == "heading":
+            raw_h = str(blk.get("raw") or "").strip()
+            txt_h = (blk.get("text") or "").strip()
+            lbl_h = str(blk.get("label") or "").strip()
+            if raw_h and raw_h.startswith(txt_h):
+                out_parts.append(raw_h)
+            elif lbl_h and "\\label{" not in txt_h:
+                out_parts.append(f"{txt_h}\\label{{{lbl_h}}}")
+            else:
+                out_parts.append(txt_h)
         else:
             out_parts.append((blk.get("text") or "").strip())
 

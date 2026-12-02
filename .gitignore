@@ -1,5 +1,6 @@
 # --- Secrets & Runtime User Data (NEVER commit!) ---
 local_data/
+NEXT_SESSION_HANDOFF.md
 *.env
 .env*
 settings.json

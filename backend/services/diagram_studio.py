@@ -29,6 +29,21 @@ from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 VENUE_DIAGRAM_THEMES: dict[str, dict[str, Any]] = {
+    "SCI Pastel Mosaic": {
+        "bg": "#FFFFFF",
+        "ink": "#1E293B",
+        "muted": "#475569",
+        "arrow": "#2C3545",
+        "group_bg": "#FFFDFD",
+        "group_border": "#2C3545",
+        "palette": {
+            "primary": ("#DCEBF7", "#2563EB", "#163A5F"),
+            "accent": ("#FCE8D5", "#E06D67", "#7A3A12"),
+            "sage": ("#D9F1E4", "#16A34A", "#144B30"),
+            "violet": ("#EAE3FA", "#7C3AED", "#3B296E"),
+            "neutral": ("#EEF2F6", "#64748B", "#334155"),
+        },
+    },
     "CVPR Clean Slate": {
         "bg": "#FFFFFF",
         "ink": "#16191F",
@@ -59,7 +74,7 @@ VENUE_DIAGRAM_THEMES: dict[str, dict[str, Any]] = {
             "neutral": ("#F4F4F5", "#71717A", "#27272A"),
         },
     },
-    "Nature Crisp": {
+    "Nature Scientific": {
         "bg": "#FFFFFF",
         "ink": "#111827",
         "muted": "#4B5563",
@@ -72,6 +87,36 @@ VENUE_DIAGRAM_THEMES: dict[str, dict[str, Any]] = {
             "sage": ("#CCFBF1", "#0F766E", "#115E59"),
             "violet": ("#EDE9FE", "#6D28D9", "#4C1D95"),
             "neutral": ("#F1F5F9", "#64748B", "#1E293B"),
+        },
+    },
+    "IEEE Classic": {
+        "bg": "#FFFFFF",
+        "ink": "#0F172A",
+        "muted": "#475569",
+        "arrow": "#1E293B",
+        "group_bg": "#F8FAFC",
+        "group_border": "#94A3B8",
+        "palette": {
+            "primary": ("#DBEAFE", "#1D4ED8", "#1E3A8A"),
+            "accent": ("#FEF3C7", "#B45309", "#78350F"),
+            "sage": ("#DCFCE7", "#15803D", "#14532D"),
+            "violet": ("#E8E6FD", "#4338CA", "#312E81"),
+            "neutral": ("#F1F5F9", "#64748B", "#1E293B"),
+        },
+    },
+    "Minimal Monochrome": {
+        "bg": "#FFFFFF",
+        "ink": "#18181B",
+        "muted": "#52525B",
+        "arrow": "#27272A",
+        "group_bg": "#FAFAFA",
+        "group_border": "#A1A1AA",
+        "palette": {
+            "primary": ("#ECEEF2", "#27272A", "#18181B"),
+            "accent": ("#F4F4F5", "#52525B", "#18181B"),
+            "sage": ("#F1F3F2", "#3F3F46", "#18181B"),
+            "violet": ("#F3F2F5", "#52525B", "#18181B"),
+            "neutral": ("#F8F8F9", "#71717A", "#27272A"),
         },
     },
 }
@@ -267,8 +312,11 @@ def _darken_hex(hex_color: str, factor: float = 0.72) -> str:
 
 
 def _resolve_theme(blueprint: dict[str, Any]) -> dict[str, Any]:
-    """Resolve venue theme and apply any user-chosen custom primary/accent/sage colors."""
-    base = VENUE_DIAGRAM_THEMES.get(blueprint.get("venue_theme", "CVPR Clean Slate"), VENUE_DIAGRAM_THEMES["CVPR Clean Slate"])
+    """Resolve venue theme and apply any user-chosen custom primary/accent/sage colors (1:1 synced with frontend)."""
+    t_name = str(blueprint.get("venue_theme") or "CVPR Clean Slate")
+    if t_name == "Nature Crisp":
+        t_name = "Nature Scientific"
+    base = VENUE_DIAGRAM_THEMES.get(t_name, VENUE_DIAGRAM_THEMES["CVPR Clean Slate"])
     custom = blueprint.get("custom_colors")
     if not isinstance(custom, dict) or not custom:
         return base
@@ -276,8 +324,16 @@ def _resolve_theme(blueprint: dict[str, Any]) -> dict[str, Any]:
     for tone_k in ("primary", "accent", "sage", "violet"):
         hx = str(custom.get(tone_k) or "").strip()
         if re.match(r"^#[0-9A-Fa-f]{6}$", hx):
-            palette[tone_k] = [_tint_hex(hx, 0.87), hx, _darken_hex(hx, 0.76)]
-    return {**base, "palette": palette}
+            palette[tone_k] = [_tint_hex(hx, 0.87), hx, _darken_hex(hx, 0.72)]
+    p_hex = str(custom.get("primary") or "").strip()
+    has_p = bool(re.match(r"^#[0-9A-Fa-f]{6}$", p_hex))
+    return {
+        **base,
+        "arrow": _darken_hex(p_hex, 0.82) if has_p else base["arrow"],
+        "group_bg": _tint_hex(p_hex, 0.94) if has_p else base["group_bg"],
+        "group_border": _tint_hex(p_hex, 0.56) if has_p else base["group_border"],
+        "palette": palette,
+    }
 
 
 def make_procedural_icon_png(kind: str, stroke_hex: str = "#1E3A5F", size: int = 256) -> bytes:
@@ -698,7 +754,12 @@ def _fit_group_label(label: str, g_w: float, base_fs: float) -> tuple[float, lis
 
 
 def render_diagram_svg(blueprint: dict[str, Any]) -> str:
-    """Render publication SVG with strict Z-order: Groups -> Nodes -> Routed Arrows -> Edge Labels."""
+    """Render publication SVG (auto-dispatches V3 Asymmetric Framework vs classic node-edge diagram)."""
+    if blueprint.get("schema_version") == "framework_v3" or isinstance(blueprint.get("regions"), list):
+        from backend.services.framework_render import render_framework_svg
+
+        svg_str, _ = render_framework_svg(blueprint)
+        return svg_str
     theme = _resolve_theme(blueprint)
     W, H = int(blueprint.get("width", 1240)), int(blueprint.get("height", 520))
     base_fs = float(blueprint.get("font_size", 14))
@@ -796,6 +857,10 @@ def _set_line_dash(shape_or_line, dash: str = "dash") -> None:
 
 def export_diagram_pptx_bytes(blueprint: dict[str, Any]) -> bytes:
     """1:1 Visual-Fidelity Editable PowerPoint (.pptx) matching the interactive canvas exactly."""
+    if blueprint.get("schema_version") == "framework_v3" or isinstance(blueprint.get("regions"), list):
+        from backend.services.framework_render import export_framework_pptx_bytes
+
+        return export_framework_pptx_bytes(blueprint)
     theme = _resolve_theme(blueprint)
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)

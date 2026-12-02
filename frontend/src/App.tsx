@@ -1,12 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  AtSign,
   BarChart3,
   BookMarked,
   BookOpen,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
+  Brain,
   FileCode2,
   FileText,
   FileUp,
@@ -19,8 +18,7 @@ import {
   Minus,
   Moon,
   Network,
-  PanelRight,
-  Presentation,
+  RefreshCw,
   Save,
   Settings,
   SquarePen,
@@ -32,10 +30,8 @@ import {
 import { api, downloadBlob } from './api';
 import { CitationStudio } from './components/CitationStudio';
 import {
-  AgentTodoItem,
   ChatMessage,
   ConversationPane,
-  SessionArtifact,
 } from './components/ConversationPane';
 import { DataTableStudio, ExternalChartPayload } from './components/DataTableStudio';
 import { DiagramRefinementPayload, DiagramStudio } from './components/DiagramStudio';
@@ -43,7 +39,7 @@ import { FigurePatcherStudio, IncomingRasterPayload } from './components/FigureP
 import { ExternalManuscriptAction, ManuscriptStudio } from './components/ManuscriptStudio';
 import { ModelHubModal, TabKey } from './components/ModelHubModal';
 import { Lang, T } from './i18n';
-import { DiagramBlueprint, SettingsPayload, StudioId } from './types';
+import { DiagramBlueprint, PaperProject, SavedDiagramItem, SettingsPayload, StudioId, TexWorkspaceInfo } from './types';
 
 declare global {
   interface Window {
@@ -53,7 +49,14 @@ declare global {
         get_default_dirs?: () => Promise<{ app_dir: string; exports_dir: string; last_dir: string }>;
         save_file_b64?: (filename: string, data_b64: string) => Promise<{ ok: boolean; cancelled?: boolean; path?: string; filename?: string }>;
         pick_workspace_folder?: () => Promise<{ ok: boolean; cancelled?: boolean; path?: string; name?: string }>;
-        pick_import_file?: () => Promise<{ ok: boolean; cancelled?: boolean; path?: string; filename?: string; b64?: string }>;
+        pick_import_file?: () => Promise<{
+          ok: boolean;
+          cancelled?: boolean;
+          path?: string;
+          filename?: string;
+          b64?: string;
+          files?: Array<{ path: string; filename: string; b64: string }>;
+        }>;
         open_file_location?: (path: string) => Promise<{ ok: boolean }>;
         minimize?: () => Promise<void>;
         toggle_maximize?: () => Promise<boolean>;
@@ -70,15 +73,33 @@ interface ChatSession {
   updatedAt: number;
 }
 
-interface TexWorkspaceState {
-  root_dir: string;
-  project_name: string;
-  main_tex: string;
-  active_file: string;
-  tex_files: Array<{ rel: string; name: string; size_kb: number; is_entry: boolean }>;
-  bib_files: Array<{ rel: string; name: string; size_kb: number }>;
-  figures: Array<{ rel: string; name: string; ext: string; size_kb: number }>;
-  data_files: Array<{ rel: string; name: string; size_kb: number }>;
+function makeBlankProject(name = '未命名论文'): PaperProject {
+  return {
+    id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    kind: 'md',
+    title: name,
+    content: '',
+    originalContent: '',
+    preamble: '',
+    venue: 'CVPR / ICCV',
+    bibtex: '',
+    texWorkspace: null,
+    updatedAt: Date.now(),
+  };
+}
+
+function inferProjectKind(filename: string, sourceType?: string): PaperProject['kind'] {
+  const low = (filename || '').toLowerCase();
+  if (low.endsWith('.tex') || sourceType === 'latex') return 'tex';
+  if (low.endsWith('.docx') || sourceType === 'docx') return 'docx';
+  if (low.endsWith('.pdf') || sourceType === 'pdf') return 'pdf';
+  return 'md';
+}
+
+function shortWorkspaceName(raw: string): string {
+  const clean = (raw || '').replace(/\.[^.]+$/, '').trim();
+  return clean.slice(0, 26) || '论文工作区';
 }
 
 /** Recursively collect files from a dropped FileSystemDirectoryEntry (browser/WebView2 folder drop). */
@@ -136,12 +157,11 @@ export default function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [inspectorTab, setInspectorTab] = useState<'todos' | 'artifacts'>('todos');
-  const [treeOpen, setTreeOpen] = useState(true);
 
-  const [todosBySession, setTodosBySession] = useState<Record<string, AgentTodoItem[]>>({});
-  const [artifactsBySession, setArtifactsBySession] = useState<Record<string, SessionArtifact[]>>({});
+  const [savedDiagrams, setSavedDiagrams] = useState<SavedDiagramItem[]>([]);
+  const [activeDiagramId, setActiveDiagramId] = useState<string>('');
+  const [updateBadge, setUpdateBadge] = useState<{ version: string; patchMb: number } | null>(null);
+  const stateHydratedRef = useRef(false);
 
   const [theme, setTheme] = useState<'paper' | 'ink'>('paper');
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('ph_lang') as Lang) || 'zh');
@@ -154,23 +174,43 @@ export default function App() {
   };
   const [toast, setToast] = useState<{ msg: string; revealPath?: string } | null>(null);
   const [exportsDir, setExportsDir] = useState('');
-  const [lastImportPath, setLastImportPath] = useState('');
   const [lastExportPath, setLastExportPath] = useState('');
-  const [texWorkspace, setTexWorkspace] = useState<TexWorkspaceState | null>(null);
   const [folderDragOver, setFolderDragOver] = useState(false);
   const [externalAttachImg, setExternalAttachImg] = useState<{ id: number; dataUrl: string } | null>(null);
+  const [externalMentionProject, setExternalMentionProject] = useState<{ id: number; projectId: string } | null>(null);
   const nativeDropHandledRef = useRef(0);
   const wsZipInputRef = useRef<HTMLInputElement>(null);
 
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [sample, setSample] = useState<any>(null);
 
-  const [title, setTitle] = useState('PaperHarness');
-  const [content, setContent] = useState('');
-  const [originalContent, setOriginalContent] = useState('');
-  const [preamble, setPreamble] = useState('');
-  const [venue, setVenue] = useState('CVPR / ICCV');
-  const [bibtex, setBibtex] = useState('');
+  // Multi-paper workspaces: every imported paper or LaTeX folder is an independent workspace!
+  const [projects, setProjects] = useState<PaperProject[]>(() => [makeBlankProject('示例论文')]);
+  const [activeProjectId, setActiveProjectId] = useState<string>(() => '');
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0];
+  const title = activeProject.title;
+  const content = activeProject.content;
+  const originalContent = activeProject.originalContent;
+  const preamble = activeProject.preamble;
+  const postamble = activeProject.postamble || '';
+  const venue = activeProject.venue;
+  const bibtex = activeProject.bibtex;
+  const texWorkspace = activeProject.texWorkspace || null;
+
+  const patchActiveProject = (patch: Partial<PaperProject> | ((prev: PaperProject) => PaperProject)) => {
+    const targetId = activeProject.id;
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== targetId) return p;
+        return typeof patch === 'function' ? patch(p) : { ...p, ...patch, updatedAt: Date.now() };
+      }),
+    );
+  };
+  const setContent = (val: string) => patchActiveProject({ content: val });
+  const setOriginalContent = (val: string) => patchActiveProject({ originalContent: val });
+  const setVenue = (val: string) => patchActiveProject({ venue: val });
+  const setBibtex = (val: string) => patchActiveProject({ bibtex: val });
 
   const [patcherSvg, setPatcherSvg] = useState('');
   const [incomingRaster, setIncomingRaster] = useState<IncomingRasterPayload | null>(null);
@@ -183,8 +223,6 @@ export default function App() {
   const t = T[lang];
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
-  const todos = todosBySession[activeSession.id] || [];
-  const artifacts = artifactsBySession[activeSession.id] || [];
   const runningCount = Object.values(streamingMap).filter(Boolean).length;
 
   const studioMeta: Array<{ id: StudioId; label: string; tag: string; icon: React.FC<any> }> = [
@@ -237,21 +275,97 @@ export default function App() {
     }
   }, [sessions]);
 
+  // Persist full app state (papers, diagrams, chats) to local disk `local_data/app_state.json` (survives restarts & port changes!)
   useEffect(() => {
-    Promise.all([api.getSettings(), api.sample(), api.health()])
-      .then(([s, smp, h]) => {
+    if (!stateHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      api
+        .saveAppState({
+          projects,
+          activeProjectId: activeProject.id,
+          savedDiagrams,
+          activeDiagramId,
+          sessions: sessions.slice(0, 24),
+          activeSessionId: activeSession.id,
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [projects, activeProjectId, savedDiagrams, activeDiagramId, sessions, activeSessionId]);
+
+  useEffect(() => {
+    Promise.all([api.getSettings(), api.sample(), api.health(), api.loadAppState().catch(() => ({ has_state: false }))])
+      .then(([s, smp, h, st]) => {
         setSettings(s);
         setSample(smp);
         if (h?.exports_dir) setExportsDir(h.exports_dir);
-        if (smp?.paper) {
-          setTitle(smp.paper.title);
-          setContent(smp.paper.content);
-          setOriginalContent(smp.paper.content);
-          setVenue(smp.paper.venue || 'CVPR / ICCV');
-          setBibtex(smp.paper.bibtex || '');
+        if (st?.has_state) {
+          if (Array.isArray(st.projects) && st.projects.length > 0) {
+            setProjects(st.projects);
+            const actId = st.activeProjectId || st.projects[0].id;
+            setActiveProjectId(actId);
+            const actProj = st.projects.find((p: PaperProject) => p.id === actId) || st.projects[0];
+            if (actProj?.texWorkspace?.root_dir) {
+              api.workspaceActivate(actProj.texWorkspace.root_dir).catch(() => {});
+            }
+          } else if (smp?.paper) {
+            const sampleProj: PaperProject = {
+              id: 'p-sample',
+              name: shortWorkspaceName(smp.paper.title || '示例论文'),
+              kind: 'sample',
+              title: smp.paper.title,
+              content: smp.paper.content,
+              originalContent: smp.paper.content,
+              preamble: '',
+              venue: smp.paper.venue || 'CVPR / ICCV',
+              bibtex: smp.paper.bibtex || '',
+              texWorkspace: null,
+              updatedAt: Date.now(),
+            };
+            setProjects([sampleProj]);
+            setActiveProjectId(sampleProj.id);
+          }
+          if (Array.isArray(st.savedDiagrams)) {
+            setSavedDiagrams(st.savedDiagrams);
+            setActiveDiagramId(st.activeDiagramId || st.savedDiagrams[0]?.id || '');
+          }
+          if (Array.isArray(st.sessions) && st.sessions.length > 0) {
+            setSessions(st.sessions);
+            setActiveSessionId(st.activeSessionId || st.sessions[0].id);
+          }
+        } else if (smp?.paper) {
+          const sampleProj: PaperProject = {
+            id: 'p-sample',
+            name: shortWorkspaceName(smp.paper.title || '示例论文'),
+            kind: 'sample',
+            title: smp.paper.title,
+            content: smp.paper.content,
+            originalContent: smp.paper.content,
+            preamble: '',
+            venue: smp.paper.venue || 'CVPR / ICCV',
+            bibtex: smp.paper.bibtex || '',
+            texWorkspace: null,
+            updatedAt: Date.now(),
+          };
+          setProjects([sampleProj]);
+          setActiveProjectId(sampleProj.id);
+        }
+        stateHydratedRef.current = true;
+      })
+      .catch((err) => {
+        stateHydratedRef.current = true;
+        notify(err.message);
+      });
+
+    // Quietly check GitHub Releases once on startup for 1.5MB incremental hot-patch updates
+    api
+      .updateCheck()
+      .then((res) => {
+        if (res?.ok && res.has_update) {
+          setUpdateBadge({ version: res.latest_version, patchMb: res.patch_size_mb || 0 });
         }
       })
-      .catch((err) => notify(err.message));
+      .catch(() => {});
 
     const onFileIo = (e: Event) => {
       const d = (e as CustomEvent<{ kind: 'export' | 'import'; filename: string; path: string }>).detail;
@@ -259,8 +373,6 @@ export default function App() {
       if (d.kind === 'export') {
         setLastExportPath(d.path);
         notify(`已导出 ${d.filename} → ${d.path}`, d.path);
-      } else {
-        setLastImportPath(d.path);
       }
     };
     const onNativeFolderDrop = (e: Event) => {
@@ -281,34 +393,82 @@ export default function App() {
     };
   }, []);
 
+  const handleSelectProject = (projectId: string, openManuscript = false) => {
+    const target = projects.find((p) => p.id === projectId);
+    if (!target) return;
+    setActiveProjectId(target.id);
+    api.workspaceActivate(target.texWorkspace?.root_dir || null).catch(() => {});
+    if (openManuscript) openToolStudio('manuscript', false);
+  };
+
+  const handleDeleteProject = (projectId: string) => {
+    const target = projects.find((p) => p.id === projectId);
+    if (!target) return;
+    const remaining = projects.filter((p) => p.id !== projectId);
+    if (remaining.length === 0) {
+      const blank = makeBlankProject(lang === 'zh' ? '空白论文' : 'Untitled');
+      setProjects([blank]);
+      setActiveProjectId(blank.id);
+      api.workspaceActivate(null).catch(() => {});
+    } else {
+      setProjects(remaining);
+      if (activeProject.id === projectId) {
+        const next = remaining[0];
+        setActiveProjectId(next.id);
+        api.workspaceActivate(next.texWorkspace?.root_dir || null).catch(() => {});
+      }
+    }
+    notify(lang === 'zh' ? `已删除论文工作区：${target.name}` : `Removed workspace: ${target.name}`);
+  };
+
   const applyLoadedWorkspace = (ws: any) => {
-    setTexWorkspace({
+    const tw: TexWorkspaceInfo = {
       root_dir: ws.root_dir,
       project_name: ws.project_name,
       main_tex: ws.main_tex,
       active_file: ws.active_file || ws.main_tex,
+      compiled_pdf: ws.compiled_pdf || '',
+      compiled_pdf_pages: ws.compiled_pdf_pages || 0,
       tex_files: ws.tex_files || [],
       bib_files: ws.bib_files || [],
       figures: ws.figures || [],
       data_files: ws.data_files || [],
+    };
+    const newId = `p-ws-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const newProj: PaperProject = {
+      id: newId,
+      name: shortWorkspaceName(ws.project_name || ws.title || 'LaTeX项目'),
+      kind: 'latex_dir',
+      title: ws.title || ws.project_name || 'LaTeX Project',
+      author: ws.author || '',
+      content: ws.content ?? '',
+      originalContent: ws.content ?? '',
+      preamble: ws.preamble || '',
+      postamble: ws.postamble || '',
+      venue: 'CVPR / ICCV',
+      bibtex: ws.bibtex || '',
+      sourcePath: ws.root_dir,
+      sourceFilename: ws.active_file || ws.main_tex || 'main.tex',
+      texWorkspace: tw,
+      updatedAt: Date.now(),
+    };
+    setProjects((prev) => {
+      const existing = prev.find((p) => p.texWorkspace?.root_dir === ws.root_dir);
+      if (existing) {
+        setActiveProjectId(existing.id);
+        return prev.map((p) => (p.id === existing.id ? { ...newProj, id: existing.id } : p));
+      }
+      setActiveProjectId(newId);
+      return [newProj, ...prev];
     });
-    if (ws.title) setTitle(ws.title);
-    if (ws.content !== undefined) {
-      setContent(ws.content);
-      setOriginalContent(ws.content);
-    }
-    setPreamble(ws.preamble || '');
-    if (ws.bibtex) setBibtex(ws.bibtex);
-    setLastImportPath(ws.root_dir);
     setActiveTool('manuscript');
     setAutoOpened(false);
     setWorkspaceOpen(true);
-    setInspectorOpen(true);
-    setSidebarOpen(false);
+    setSidebarOpen(true);
     notify(
       lang === 'zh'
-        ? `已挂载 LaTeX 工作区：${ws.project_name}（${ws.tex_files?.length || 0} 个 .tex · ${ws.figures?.length || 0} 张图片 · ${ws.bib_files?.length || 0} 个 .bib）`
-        : `Mounted LaTeX workspace: ${ws.project_name}`,
+        ? `已新建 LaTeX 论文工作区「${newProj.name}」（${tw.tex_files.length} 个 .tex · ${tw.figures.length} 张图 · 对话中输入 @ 可引用）`
+        : `Mounted LaTeX workspace: ${newProj.name}`,
       ws.root_dir,
     );
   };
@@ -365,11 +525,17 @@ export default function App() {
 
   const handleOpenWorkspaceTex = async (rel: string) => {
     try {
-      const res = await api.workspaceReadFile(rel);
-      setContent(res.content);
-      setOriginalContent(res.content);
-      setPreamble(res.preamble || '');
-      setTexWorkspace((prev) => (prev ? { ...prev, active_file: rel } : prev));
+      const res = await api.workspaceReadFile(rel, false, texWorkspace?.root_dir);
+      patchActiveProject((p) => ({
+        ...p,
+        content: res.content,
+        originalContent: res.content,
+        preamble: res.preamble || '',
+        postamble: res.postamble || '',
+        sourceFilename: rel,
+        texWorkspace: p.texWorkspace ? { ...p.texWorkspace, active_file: rel } : null,
+        updatedAt: Date.now(),
+      }));
       setActiveTool('manuscript');
       setWorkspaceOpen(true);
       notify(lang === 'zh' ? `已打开工作区文件：${rel}` : `Opened ${rel}`);
@@ -381,10 +547,10 @@ export default function App() {
   const handleSaveBackToWorkspace = async () => {
     if (!texWorkspace?.active_file) return;
     try {
-      const res = await api.workspaceSaveFile(texWorkspace.active_file, content, preamble);
+      const res = await api.workspaceSaveFile(texWorkspace.active_file, content, preamble, postamble, texWorkspace.root_dir);
       setOriginalContent(content);
       setLastExportPath(res.full_path);
-      notify(lang === 'zh' ? `已保存回原工作区（已自动备份 .bak）：${res.full_path}` : `Saved to ${res.full_path}`, res.full_path);
+      notify(lang === 'zh' ? `已按原格式保存回工作区（已自动备份 .bak）：${res.full_path}` : `Saved to ${res.full_path}`, res.full_path);
     } catch (e: any) {
       notify(e.message);
     }
@@ -423,9 +589,35 @@ export default function App() {
     setActiveTool(st);
     setAutoOpened(byAgent);
     setWorkspaceOpen(true);
-    // Give wide studios generous horizontal room automatically (user can still re-open inspector anytime)
-    setInspectorOpen(false);
-    if (st === 'diagrams' || st === 'manuscript') setSidebarOpen(false);
+    if (st === 'diagrams') setSidebarOpen(false);
+  };
+
+  const handlePersistDiagram = (bp: DiagramBlueprint, asNew = false) => {
+    const titleStr = (bp.title || '未命名流程图').trim();
+    if (asNew || !activeDiagramId) {
+      const id = `dg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const item: SavedDiagramItem = { id, title: titleStr, projectId: activeProject.id, updatedAt: Date.now(), blueprint: bp };
+      setSavedDiagrams((prev) => [item, ...prev].slice(0, 30));
+      setActiveDiagramId(id);
+      return;
+    }
+    setSavedDiagrams((prev) => {
+      const exists = prev.some((d) => d.id === activeDiagramId);
+      if (!exists) {
+        const item: SavedDiagramItem = { id: activeDiagramId, title: titleStr, projectId: activeProject.id, updatedAt: Date.now(), blueprint: bp };
+        return [item, ...prev].slice(0, 30);
+      }
+      return prev.map((d) => (d.id === activeDiagramId ? { ...d, title: titleStr, updatedAt: Date.now(), blueprint: bp } : d));
+    });
+  };
+
+  const handleDeleteSavedDiagram = (id: string) => {
+    setSavedDiagrams((prev) => {
+      const next = prev.filter((d) => d.id !== id);
+      if (activeDiagramId === id) setActiveDiagramId(next[0]?.id || '');
+      return next;
+    });
+    notify(lang === 'zh' ? '已删除该流程图记录' : 'Deleted saved diagram');
   };
 
   const handleNewChat = () => {
@@ -470,27 +662,50 @@ export default function App() {
     delete abortMapRef.current[sessionId];
   };
 
-  const handleSessionTodoUpdate = (sessionId: string, updater: (prev: AgentTodoItem[]) => AgentTodoItem[]) => {
-    setTodosBySession((prev) => ({ ...prev, [sessionId]: updater(prev[sessionId] || []) }));
-  };
-
-  const handleSessionArtifactAdd = (sessionId: string, art: SessionArtifact) => {
-    setArtifactsBySession((prev) => ({ ...prev, [sessionId]: [art, ...(prev[sessionId] || [])] }));
-  };
-
-  const handleImportFile = async (file: File, fullPath?: string) => {
-    try {
-      const doc = await api.importFile(file);
-      setTitle(doc.title);
-      setContent(doc.content);
-      setOriginalContent(doc.content);
-      setPreamble(doc.preamble || '');
-      const loc = fullPath || file.name;
-      setLastImportPath(loc);
+  const handleImportFiles = async (files: File[], fullPaths?: string[]) => {
+    if (!files.length) return;
+    const added: PaperProject[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const fp = fullPaths?.[i];
+      try {
+        const doc = await api.importFile(file);
+        const proj: PaperProject = {
+          id: `p-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+          name: shortWorkspaceName(file.name || doc.title),
+          kind: inferProjectKind(file.name, doc.source_type),
+          title: doc.title || shortWorkspaceName(file.name),
+          author: doc.author || '',
+          content: doc.content || '',
+          originalContent: doc.content || '',
+          preamble: doc.preamble || '',
+          postamble: doc.postamble || '',
+          venue: 'CVPR / ICCV',
+          bibtex: '',
+          sourcePath: fp || file.name,
+          sourceFilename: doc.filename || file.name,
+          sourceDocId: doc.doc_id || undefined,
+          pdfDocId: doc.pdf_doc_id || undefined,
+          pdfPageCount: doc.pdf_page_count || undefined,
+          texWorkspace: null,
+          updatedAt: Date.now(),
+        };
+        added.push(proj);
+      } catch (e: any) {
+        notify(`${file.name}: ${e.message}`);
+      }
+    }
+    if (added.length > 0) {
+      setProjects((prev) => [...added, ...prev]);
+      setActiveProjectId(added[0].id);
+      api.workspaceActivate(null).catch(() => {});
       openToolStudio('manuscript', false);
-      notify(lang === 'zh' ? `已导入论文：${loc}` : `Imported: ${loc}`, fullPath);
-    } catch (e: any) {
-      notify(e.message);
+      notify(
+        added.length === 1
+          ? (lang === 'zh' ? `已新建论文工作区「${added[0].name}」（对话中输入 @ 可随时引用）` : `Created workspace: ${added[0].name}`)
+          : (lang === 'zh' ? `已批量导入 ${added.length} 篇论文工作区（对话中输入 @ 可同时引用对比）` : `Imported ${added.length} paper workspaces`),
+        fullPaths?.[0],
+      );
     }
   };
 
@@ -499,12 +714,23 @@ export default function App() {
     if (pyApi?.pick_import_file) {
       try {
         const res = await pyApi.pick_import_file();
-        if (res?.cancelled || !res?.ok || !res.b64 || !res.filename) return;
-        const bin = atob(res.b64);
-        const arr = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-        const f = new File([arr], res.filename);
-        await handleImportFile(f, res.path);
+        if (res?.cancelled || !res?.ok) return;
+        const rawList = res.files?.length
+          ? res.files
+          : res.b64 && res.filename
+            ? [{ path: res.path || res.filename, filename: res.filename, b64: res.b64 }]
+            : [];
+        if (!rawList.length) return;
+        const files: File[] = [];
+        const paths: string[] = [];
+        for (const item of rawList) {
+          const bin = atob(item.b64);
+          const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          files.push(new File([arr], item.filename));
+          paths.push(item.path);
+        }
+        await handleImportFiles(files, paths);
         return;
       } catch (e: any) {
         notify(e.message);
@@ -526,8 +752,9 @@ export default function App() {
     };
     if (evt.action === 'load_diagram' && evt.blueprint) {
       setExternalDiagram({ id: uid, blueprint: evt.blueprint });
-      focusStudio('diagrams', lang === 'zh' ? '后台对话已绘成顶刊流程图，点击左侧对话或「PPT」标签查看' : 'Background chat finished diagram');
-      if (isForeground) notify(lang === 'zh' ? 'Agent 已绘成顶刊流程图并自动打开画布' : 'Agent opened Diagram Studio');
+      handlePersistDiagram(evt.blueprint, true);
+      focusStudio('diagrams', lang === 'zh' ? '后台对话已绘成顶刊流程图并自动保存，点击左侧对话或「PPT」标签查看' : 'Background chat finished diagram');
+      if (isForeground) notify(lang === 'zh' ? 'Agent 已绘成流程图并自动保存至本机' : 'Agent opened Diagram Studio');
     } else if (evt.action === 'refine_diagram') {
       setDiagramRefinement({
         id: uid,
@@ -555,7 +782,12 @@ export default function App() {
       setContent(evt.content);
       focusStudio('manuscript');
     } else if (evt.action === 'push_edits') {
-      setExternalManuscript({ id: uid, edits: evt.edits, stream_text: evt.stream_text });
+      setExternalManuscript({
+        id: uid,
+        edits: evt.edits,
+        stream_text: evt.stream_text,
+        polish_scope: evt.polish_scope,
+      });
       focusStudio('manuscript', lang === 'zh' ? '后台对话已生成逐句润色/翻译卡片，可在「论文」工作台审校' : 'Background chat pushed manuscript edits');
     } else if (evt.action === 'open_formula_studio') {
       setExternalManuscript({ id: uid, center_view: 'formula' });
@@ -580,9 +812,11 @@ export default function App() {
     activeProv && (activeProv.has_key || activeProv.region === 'local') && (activeRoute?.model || activeProv.default_model),
   );
 
-  const handleExportWord = async () => {
+  const handleExportWord = async (forceClean = false) => {
     try {
-      const tracked = content !== originalContent;
+      const tracked = !forceClean && content !== originalContent;
+      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
+      const fallbackName = `${baseStem}${tracked ? '_tracked' : ''}.docx`;
       const res = await downloadBlob(
         '/api/manuscript/export-docx',
         {
@@ -591,11 +825,17 @@ export default function App() {
           original_text: originalContent,
           track_changes: tracked,
           author: settings?.preferences?.author_name || 'PaperHarness',
+          doc_id: activeProject.sourceDocId || undefined,
+          source_filename: activeProject.sourceFilename || undefined,
         },
-        'manuscript.docx',
+        fallbackName,
       );
       if (res.saved && !res.path) {
-        notify(tracked ? (lang === 'zh' ? '已导出 Word 修订版 .docx' : 'Exported Track Changes .docx') : (lang === 'zh' ? '已导出 .docx' : 'Exported .docx'));
+        notify(
+          tracked
+            ? (lang === 'zh' ? '已按原格式导出 Word 修订版 .docx' : 'Exported Track Changes .docx')
+            : (lang === 'zh' ? '已按原格式导出洁净版 .docx' : 'Exported clean .docx'),
+        );
       }
     } catch (e: any) {
       notify(e.message);
@@ -604,8 +844,41 @@ export default function App() {
 
   const handleExportLatex = async () => {
     try {
-      const res = await downloadBlob('/api/manuscript/export-latex', { title, content, preamble }, 'manuscript.tex');
-      if (res.saved && !res.path) notify(lang === 'zh' ? '已导出 LaTeX .tex 源码' : 'Exported .tex');
+      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
+      const res = await downloadBlob(
+        '/api/manuscript/export-latex',
+        {
+          title,
+          content,
+          preamble,
+          postamble,
+          source_type: activeProject.kind,
+          doc_id: activeProject.sourceDocId || undefined,
+          source_filename: activeProject.sourceFilename || undefined,
+        },
+        `${baseStem}.tex`,
+      );
+      if (res.saved && !res.path) notify(lang === 'zh' ? '已按原模板导出 LaTeX .tex 源码' : 'Exported .tex');
+    } catch (e: any) {
+      notify(e.message);
+    }
+  };
+
+  const handleExportText = async () => {
+    try {
+      const origExt = (activeProject.sourceFilename || '').toLowerCase().endsWith('.txt') ? '.txt' : '.md';
+      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
+      const res = await downloadBlob(
+        '/api/manuscript/export-text',
+        {
+          title,
+          content,
+          doc_id: activeProject.sourceDocId || undefined,
+          source_filename: activeProject.sourceFilename || `${baseStem}${origExt}`,
+        },
+        `${baseStem}${origExt}`,
+      );
+      if (res.saved && !res.path) notify(lang === 'zh' ? `已按原格式导出 ${origExt}` : `Exported ${origExt}`);
     } catch (e: any) {
       notify(e.message);
     }
@@ -684,6 +957,16 @@ export default function App() {
         </div>
 
         <div className="titlebar-right no-drag">
+          {updateBadge && (
+            <button
+              className="titlebar-chip"
+              onClick={() => openModelHub('updates')}
+              style={{ borderColor: 'var(--sage-border)', color: 'var(--sage)', background: 'var(--sage-soft)', fontWeight: 600 }}
+              title={lang === 'zh' ? `发现 GitHub 新版本 v${updateBadge.version}，点击一键增量热更新` : `Update available: v${updateBadge.version}`}
+            >
+              <RefreshCw size={12.5} /> {lang === 'zh' ? `新版 v${updateBadge.version}` : `v${updateBadge.version}`}
+            </button>
+          )}
           <button className="titlebar-pill" onClick={() => openModelHub('domestic')}>
             <span className={`dot-inline ${isProviderReady ? 'online' : 'offline'}`} />
             <span>
@@ -712,13 +995,21 @@ export default function App() {
                 onClick={async () => {
                   try {
                     const fname = `${(texWorkspace.project_name || 'paper').replace(/[^\w\u4e00-\u9fa5.-]/g, '_')}_submission.zip`;
-                    const res = await downloadBlob('/api/workspace/export-submission-zip', {}, fname);
+                    const overrideFiles =
+                      texWorkspace.active_file && content !== originalContent
+                        ? { [texWorkspace.active_file]: { content, preamble, postamble } }
+                        : undefined;
+                    const res = await downloadBlob(
+                      '/api/workspace/export-submission-zip',
+                      { root_dir: texWorkspace.root_dir, override_files: overrideFiles },
+                      fname,
+                    );
                     if (res.saved && !res.path) notify(lang === 'zh' ? `已打包干净投稿压缩包：${fname}` : `Exported ${fname}`);
                   } catch (e: any) {
                     notify(e.message);
                   }
                 }}
-                title={lang === 'zh' ? '一键清理 .aux/.log/.bak/编译PDF，打包干净的 Overleaf / arXiv 投稿包 (.zip)' : 'Export clean submission.zip (strips .aux/.log/.bak/compiled PDF)'}
+                title={lang === 'zh' ? '一键清理 .aux/.log/.bak/编译PDF，打包干净的 Overleaf / arXiv 投稿包 (.zip，自动包含当前未保存修改)' : 'Export clean submission.zip (strips .aux/.log/.bak/compiled PDF)'}
               >
                 <Archive size={13} /> {lang === 'zh' ? '打包投稿 .zip' : 'Submit .zip'}
               </button>
@@ -733,12 +1024,58 @@ export default function App() {
             <FolderOpen size={13} /> {lang === 'zh' ? '导出位置' : 'Exports'}
           </button>
 
-          <button className="titlebar-chip" onClick={handleExportLatex} title={t.export_tex}>
-            <FileCode2 size={13} /> .tex
+          {activeProject.kind === 'md' && (
+            <button
+              className="titlebar-chip accent"
+              onClick={handleExportText}
+              title={lang === 'zh' ? '按原格式无损导出 Markdown / 文本文件（保留原始换行与编码）' : 'Export lossless original .md / .txt'}
+            >
+              <FileText size={13} />{' '}
+              {(activeProject.sourceFilename || '').toLowerCase().endsWith('.txt')
+                ? (lang === 'zh' ? '原格式 .txt' : '.txt')
+                : (lang === 'zh' ? '原格式 .md' : '.md')}
+            </button>
+          )}
+
+          <button
+            className={`titlebar-chip ${activeProject.kind === 'tex' || activeProject.kind === 'latex_dir' ? 'accent' : ''}`}
+            onClick={handleExportLatex}
+            title={
+              activeProject.kind === 'tex' || activeProject.kind === 'latex_dir'
+                ? (lang === 'zh' ? '原格式无损导出 .tex（100% 保留原始导言区、宏包、注释、换行与编码）' : 'Lossless original-template .tex export')
+                : t.export_tex
+            }
+          >
+            <FileCode2 size={13} /> {activeProject.kind === 'tex' || activeProject.kind === 'latex_dir' ? (lang === 'zh' ? '原格式 .tex' : '.tex') : '.tex'}
           </button>
 
-          <button className="titlebar-chip accent" onClick={handleExportWord} title={t.export_docx}>
-            <FileText size={13} /> {content !== originalContent ? (lang === 'zh' ? '修订 .docx' : 'Tracked') : '.docx'}
+          {activeProject.kind === 'docx' && content !== originalContent && (
+            <button
+              className="titlebar-chip"
+              onClick={() => handleExportWord(true)}
+              title={lang === 'zh' ? '导出洁净版 Word（不含修订红线，100% 保留原文档字体、页边距、页眉页脚、分栏、插图、表格与公式）' : 'Export clean .docx preserving 100% original formatting'}
+            >
+              <FileText size={13} /> {lang === 'zh' ? '洁净 .docx' : 'Clean .docx'}
+            </button>
+          )}
+
+          <button
+            className={`titlebar-chip ${activeProject.kind === 'docx' || activeProject.kind === 'pdf' || activeProject.kind === 'sample' ? 'accent' : ''}`}
+            onClick={() => handleExportWord(false)}
+            title={
+              activeProject.kind === 'docx'
+                ? (lang === 'zh' ? '基于原 Word 模板原位更新（100% 保留原字体、页边距、页眉页脚、分栏、插图、表格、引用域与公式）' : 'Lossless in-place .docx export preserving 100% original layout')
+                : t.export_docx
+            }
+          >
+            <FileText size={13} />{' '}
+            {activeProject.kind === 'docx'
+              ? content !== originalContent
+                ? (lang === 'zh' ? '原格式修订 .docx' : 'Tracked .docx')
+                : (lang === 'zh' ? '原格式 .docx' : '.docx')
+              : content !== originalContent
+                ? (lang === 'zh' ? '修订 .docx' : 'Tracked')
+                : '.docx'}
           </button>
 
           <div className="win-controls">
@@ -766,7 +1103,6 @@ export default function App() {
               setActiveTool(null);
               setWorkspaceOpen(true);
               setSidebarOpen(true);
-              setInspectorOpen(true);
             }}
           >
             <Home size={18} strokeWidth={1.85} />
@@ -787,10 +1123,28 @@ export default function App() {
 
           <button
             className="rail-icon-btn"
+            title={lang === 'zh' ? '长期科研记忆管理' : 'Research Memory'}
+            onClick={() => openModelHub('memory')}
+          >
+            <Brain size={17} />
+          </button>
+
+          <button
+            className="rail-icon-btn"
             title={lang === 'zh' ? '多模态术语库与联网搜索设置' : 'Glossary & Web Search'}
             onClick={() => openModelHub('glossary_search')}
           >
             <BookOpen size={17} />
+          </button>
+
+          <button
+            className="rail-icon-btn"
+            title={lang === 'zh' ? '检查 GitHub 新版本与增量热更新' : 'Check Updates'}
+            onClick={() => openModelHub('updates')}
+            style={{ position: 'relative' }}
+          >
+            <RefreshCw size={16} />
+            {updateBadge && <span className="status-dot online" />}
           </button>
 
           <button
@@ -824,18 +1178,18 @@ export default function App() {
                 ref={quickImportRef}
                 type="file"
                 accept=".docx,.tex,.pdf,.md,.txt"
+                multiple
                 style={{ display: 'none' }}
                 onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) handleImportFile(f);
+                  if (e.target.files?.length) handleImportFiles(Array.from(e.target.files));
                   e.target.value = '';
                 }}
               />
               <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                <button className="icon-flat-btn" title={lang === 'zh' ? '打开整个 LaTeX 文件夹（或拖入窗口）' : 'Open LaTeX Folder'} onClick={triggerOpenLatexFolder}>
+                <button className="icon-flat-btn" title={lang === 'zh' ? '导入整个 LaTeX 论文文件夹（新建工作区）' : 'Open LaTeX Folder'} onClick={triggerOpenLatexFolder}>
                   <FolderInput size={15} />
                 </button>
-                <button className="icon-flat-btn" title={lang === 'zh' ? '导入单个文档 (.docx/.tex/.pdf)' : 'Import single file'} onClick={triggerNativeOrWebImport}>
+                <button className="icon-flat-btn" title={lang === 'zh' ? '导入一篇或多篇论文 (.docx/.tex/.pdf)' : 'Import paper files (multi-select)'} onClick={triggerNativeOrWebImport}>
                   <FileUp size={15} />
                 </button>
               </div>
@@ -847,11 +1201,136 @@ export default function App() {
             </button>
 
             <div className="history-scroll">
-              <div className="history-group-title">{lang === 'zh' ? '置顶项目' : 'Pinned'}</div>
-              <button className={`history-item ${activeTool === 'manuscript' ? 'active' : ''}`} onClick={() => openToolStudio('manuscript', false)}>
-                <span className="history-item-text">{title}</span>
-                <span className="mini-tag">{lang === 'zh' ? '论文' : 'Doc'}</span>
-              </button>
+              <div className="history-group-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span>{lang === 'zh' ? `论文工作区 (${projects.length})` : `Papers (${projects.length})`}</span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                  <button
+                    className="icon-flat-btn"
+                    style={{ width: 20, height: 20 }}
+                    title={lang === 'zh' ? '导入多篇论文文件（每篇新建独立工作区）' : 'Import paper files'}
+                    onClick={triggerNativeOrWebImport}
+                  >
+                    <FileUp size={12} />
+                  </button>
+                  <button
+                    className="icon-flat-btn"
+                    style={{ width: 20, height: 20 }}
+                    title={lang === 'zh' ? '导入整个 LaTeX 论文目录' : 'Import LaTeX folder'}
+                    onClick={triggerOpenLatexFolder}
+                  >
+                    <FolderInput size={12} />
+                  </button>
+                </div>
+              </div>
+              {projects.map((p) => {
+                const isActive = p.id === activeProject.id;
+                const tagText =
+                  p.kind === 'latex_dir'
+                    ? 'LaTeX'
+                    : p.kind === 'pdf'
+                      ? 'PDF'
+                      : p.kind === 'docx'
+                        ? 'Word'
+                        : p.kind === 'tex'
+                          ? 'TeX'
+                          : p.kind === 'sample'
+                            ? (lang === 'zh' ? '示例' : 'Demo')
+                            : (lang === 'zh' ? '文档' : 'Doc');
+                return (
+                  <React.Fragment key={p.id}>
+                    <div
+                      className={`history-item ${isActive ? 'active' : ''}`}
+                      title={`${p.title}${p.sourcePath ? `\n路径：${p.sourcePath}` : ''}\n${lang === 'zh' ? '点击切换工作区；点 @ 在对话中引用；点垃圾桶删除' : 'Click to open, @ to cite, trash to delete'}`}
+                      onClick={() => handleSelectProject(p.id, true)}
+                    >
+                      <span className="history-item-text">{p.name}</span>
+                      <span className="mini-tag">{tagText}</span>
+                      <button
+                        className="icon-flat-btn"
+                        style={{ width: 20, height: 20, flexShrink: 0 }}
+                        title={lang === 'zh' ? `在对话中 @引用「${p.name}」` : `Cite @${p.name} in chat`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExternalMentionProject({ id: Date.now() + Math.random(), projectId: p.id });
+                          notify(lang === 'zh' ? `已添加 @${p.name} 到对话框引用` : `Cited @${p.name}`);
+                        }}
+                      >
+                        <AtSign size={11.5} />
+                      </button>
+                      <button
+                        className="history-del"
+                        title={lang === 'zh' ? `删除论文工作区「${p.name}」` : `Delete workspace ${p.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteProject(p.id);
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                    {/* Nested LaTeX Workspace File Tree directly beneath the active LaTeX project */}
+                    {isActive && p.texWorkspace && (
+                      <div className="sidebar-subfiles">
+                        {p.texWorkspace.tex_files.map((f) => (
+                          <button
+                            key={f.rel}
+                            className="tree-row"
+                            style={{
+                              fontWeight: p.texWorkspace?.active_file === f.rel ? 700 : 400,
+                              color: p.texWorkspace?.active_file === f.rel ? 'var(--accent)' : undefined,
+                            }}
+                            onClick={() => handleOpenWorkspaceTex(f.rel)}
+                          >
+                            <FileText size={11.5} color="var(--accent)" style={{ flexShrink: 0 }} />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.rel}</span>
+                          </button>
+                        ))}
+                        {p.texWorkspace.bib_files.map((bf) => (
+                          <button key={bf.rel} className="tree-row" onClick={() => openToolStudio('citations', false)}>
+                            <BookMarked size={11.5} color="var(--sage)" style={{ flexShrink: 0 }} />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{bf.rel}</span>
+                          </button>
+                        ))}
+                        {p.texWorkspace.data_files.map((df) => (
+                          <button
+                            key={df.rel}
+                            className="tree-row"
+                            onClick={async () => {
+                              const r = await api.workspaceReadFile(df.rel);
+                              setExternalChart({ id: Date.now(), sub_mode: 'figure', csv_text: r.content, title: df.name });
+                              openToolStudio('charts', false);
+                            }}
+                          >
+                            <BarChart3 size={11.5} color="var(--amber)" style={{ flexShrink: 0 }} />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{df.rel}</span>
+                          </button>
+                        ))}
+                        {p.texWorkspace.figures.map((fg) => (
+                          <div key={fg.rel} style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                            <button
+                              className="tree-row"
+                              style={{ flex: 1, minWidth: 0 }}
+                              title={lang === 'zh' ? `点名称在「安全改图文字」打开 ${fg.rel}` : `Edit text in ${fg.rel}`}
+                              onClick={() => handleOpenWorkspaceFigureInPatcher(fg.rel)}
+                            >
+                              <Type size={11} color="var(--violet)" style={{ flexShrink: 0 }} />
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{fg.rel}</span>
+                            </button>
+                            <button
+                              className="icon-flat-btn"
+                              style={{ width: 20, height: 20, flexShrink: 0 }}
+                              title={lang === 'zh' ? `把 ${fg.name} 附带到对话框` : `Send ${fg.name} to chat`}
+                              onClick={() => handleSendWorkspaceFigureToChat(fg.rel)}
+                            >
+                              <ImagePlus size={11} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              })}
 
               <div className="history-group-title" style={{ marginTop: 14 }}>
                 {lang === 'zh' ? '科研工作台' : 'Tools'}
@@ -910,12 +1389,15 @@ export default function App() {
           sessionId={activeSession.id}
           sessionTitle={activeSession.title}
           messages={activeSession.messages}
+          projects={projects}
+          activeProjectId={activeProject.id}
           isStreaming={Boolean(streamingMap[activeSession.id])}
           runningCount={runningCount}
           sidebarOpen={sidebarOpen}
           workspaceOpen={workspaceOpen}
           workspaceContext={{
             studio: activeTool || 'manuscript',
+            source_type: activeProject.kind,
             title,
             venue,
             manuscript: content,
@@ -930,19 +1412,19 @@ export default function App() {
               : null,
           }}
           externalAttachImage={externalAttachImg}
+          externalMentionProject={externalMentionProject}
+          onSelectProject={(pid) => handleSelectProject(pid, true)}
           onMessagesChange={handleUpdateSessionMessages}
           onStreamingChange={handleStreamingChange}
           onAbortSession={handleAbortSession}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onToggleWorkspace={() => setWorkspaceOpen((v) => !v)}
           onNewChat={handleNewChat}
-          onImportDocFile={handleImportFile}
+          onImportDocFiles={(files) => handleImportFiles(files)}
           onPickImportDoc={triggerNativeOrWebImport}
           onOpenModelHub={() => openModelHub('domestic')}
           onUiAction={handleOmniUiAction}
           onJumpStudio={(st) => openToolStudio(st, false)}
-          onTodoUpdate={handleSessionTodoUpdate}
-          onArtifactAdd={handleSessionArtifactAdd}
           onNotify={notify}
         />
 
@@ -1011,18 +1493,8 @@ export default function App() {
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
                     <button
-                      className={`icon-flat-btn ${inspectorOpen ? 'active' : ''}`}
-                      onClick={() => setInspectorOpen((v) => !v)}
-                      title={lang === 'zh' ? '显示/隐藏产物与待办栏' : 'Toggle Artifacts & Todos'}
-                    >
-                      <PanelRight size={15.5} />
-                    </button>
-                    <button
                       className="icon-flat-btn"
-                      onClick={() => {
-                        setActiveTool(null);
-                        setInspectorOpen(true);
-                      }}
+                      onClick={() => setActiveTool(null)}
                       title={lang === 'zh' ? '收起工作台返回简洁画布' : 'Return to clean canvas'}
                     >
                       <X size={15.5} />
@@ -1036,19 +1508,44 @@ export default function App() {
                       lang={lang}
                       t={t}
                       title={title}
+                      author={activeProject.author}
+                      sourceKind={activeProject.kind}
                       content={content}
                       originalContent={originalContent}
                       venue={venue}
+                      bibtex={bibtex}
+                      pdfDocId={activeProject.pdfDocId}
+                      compiledPdf={texWorkspace?.compiled_pdf}
                       externalAction={externalManuscript}
                       hasWorkspace={Boolean(texWorkspace)}
+                      workspaceRootDir={texWorkspace?.root_dir}
+                      workspaceMainTex={texWorkspace?.main_tex}
                       onPatchWorkspaceFigure={handleOpenWorkspaceFigureInPatcher}
                       onContentChange={setContent}
                       onVenueChange={setVenue}
-                      onImportLoaded={(doc) => {
-                        setTitle(doc.title);
-                        setContent(doc.content);
-                        setOriginalContent(doc.content);
-                        setPreamble(doc.preamble || '');
+                      onImportLoaded={(doc: any) => {
+                        const np: PaperProject = {
+                          id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                          name: shortWorkspaceName(doc.filename || doc.title || '导入论文'),
+                          kind: inferProjectKind(doc.filename || doc.title || '', doc.source_type),
+                          title: doc.title,
+                          author: doc.author || '',
+                          content: doc.content,
+                          originalContent: doc.content,
+                          preamble: doc.preamble || '',
+                          postamble: doc.postamble || '',
+                          venue: 'CVPR / ICCV',
+                          bibtex: '',
+                          sourceFilename: doc.filename || undefined,
+                          sourceDocId: doc.doc_id || undefined,
+                          pdfDocId: doc.pdf_doc_id || undefined,
+                          pdfPageCount: doc.pdf_page_count || undefined,
+                          texWorkspace: null,
+                          updatedAt: Date.now(),
+                        };
+                        setProjects((prev) => [np, ...prev]);
+                        setActiveProjectId(np.id);
+                        api.workspaceActivate(null).catch(() => {});
                       }}
                       onNotify={notify}
                     />
@@ -1075,17 +1572,29 @@ export default function App() {
                       lang={lang}
                       t={t}
                       templates={sample.diagram_templates}
+                      frameworkTemplates={sample.framework_templates}
                       themes={sample.diagram_themes}
                       themeDefs={sample.diagram_theme_defs}
+                      imageModels={sample.image_models}
                       manuscriptContent={content}
                       workspaceFigures={texWorkspace?.figures || []}
+                      savedDiagrams={savedDiagrams}
+                      activeDiagramId={activeDiagramId}
+                      onSelectSavedDiagram={setActiveDiagramId}
+                      onDeleteSavedDiagram={handleDeleteSavedDiagram}
+                      onPersistDiagram={handlePersistDiagram}
                       externalDiagram={externalDiagram}
                       externalRefinement={diagramRefinement}
                       onSendSvgToPatcher={(svg) => {
                         setPatcherSvg(svg);
                         openToolStudio('patcher', false);
                       }}
-                      onOpenModelHub={() => openModelHub('domestic')}
+                      onSendRasterToPatcher={(image_b64, width, height) => {
+                        setIncomingRaster({ id: Date.now(), image_b64, width, height, boxes: [] });
+                        openToolStudio('patcher', false);
+                        notify(lang === 'zh' ? '已将 AI 草图送入「安全改图文字」，框选即可 0 损修改局部文字' : 'Sent AI draft to Safe Figure Patcher');
+                      }}
+                      onOpenModelHub={() => openModelHub('routing')}
                       onNotify={notify}
                     />
                   )}
@@ -1107,241 +1616,6 @@ export default function App() {
               </div>
             )}
           </main>
-        )}
-
-        {/* 5. FAR-RIGHT INSPECTOR: 产物 / 待办 + 工作区文件树 (Mrite exact right panel!) */}
-        {inspectorOpen && (
-          <aside className="inspector-rail">
-            <div className="inspector-top">
-              <div className="inspector-head">
-                <div className="segmented" style={{ marginLeft: 'auto' }}>
-                  <button className={`seg-btn ${inspectorTab === 'artifacts' ? 'active' : ''}`} style={{ height: 26, fontSize: 12 }} onClick={() => setInspectorTab('artifacts')}>
-                    {lang === 'zh' ? `产物${artifacts.length ? ` (${artifacts.length})` : ''}` : `Artifacts`}
-                  </button>
-                  <button className={`seg-btn ${inspectorTab === 'todos' ? 'active' : ''}`} style={{ height: 26, fontSize: 12 }} onClick={() => setInspectorTab('todos')}>
-                    {lang === 'zh' ? `待办${todos.length ? ` (${todos.length})` : ''}` : `Tasks`}
-                  </button>
-                </div>
-              </div>
-
-              <div className="inspector-body">
-                {inspectorTab === 'todos' ? (
-                  todos.length === 0 ? (
-                    <div className="inspector-empty">
-                      <div style={{ fontWeight: 600, color: 'var(--ink-secondary)', marginBottom: 4 }}>
-                        {lang === 'zh' ? '本对话暂无待办' : 'No active tasks'}
-                      </div>
-                      <div>{lang === 'zh' ? 'Agent 开始规划后会显示在这里' : 'Agent steps will appear here'}</div>
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                      {todos.map((td) => (
-                        <div
-                          key={td.id}
-                          className="card"
-                          style={{ padding: '8px 10px', fontSize: 12, display: 'flex', alignItems: 'flex-start', gap: 7, cursor: td.studio ? 'pointer' : 'default' }}
-                          onClick={() => td.studio && openToolStudio(td.studio, false)}
-                        >
-                          {td.status === 'running' ? (
-                            <Loader2 size={13.5} className="spin" color="var(--accent)" style={{ flexShrink: 0, marginTop: 2 }} />
-                          ) : (
-                            <CheckCircle2 size={13.5} color={td.status === 'error' ? 'var(--vermilion)' : 'var(--sage)'} style={{ flexShrink: 0, marginTop: 2 }} />
-                          )}
-                          <span style={{ lineHeight: 1.45 }}>{td.label}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )
-                ) : artifacts.length === 0 ? (
-                  <div className="inspector-empty">
-                    <div style={{ fontWeight: 600, color: 'var(--ink-secondary)', marginBottom: 4 }}>
-                      {lang === 'zh' ? '本对话暂无产物' : 'No artifacts yet'}
-                    </div>
-                    <div>{lang === 'zh' ? '流程图、高 DPI 图表与三线表将自动归档于此' : 'Generated PPTX, charts & tables appear here'}</div>
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {artifacts.map((art) => (
-                      <div key={art.id} className="card" style={{ padding: '9px 10px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                          <strong style={{ fontSize: 12.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{art.title}</strong>
-                          <span style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>{art.createdAt}</span>
-                        </div>
-                        <div style={{ display: 'flex', gap: 5 }}>
-                          <button className="btn btn-sm" style={{ flex: 1, height: 26, fontSize: 11.5 }} onClick={() => openToolStudio(art.studio, false)}>
-                            {lang === 'zh' ? '打开查看' : 'Open'}
-                          </button>
-                          {art.blueprint && (
-                            <button
-                              className="btn btn-primary btn-sm"
-                              style={{ height: 26, fontSize: 11.5 }}
-                              onClick={() => downloadBlob('/api/diagrams/export-pptx', { blueprint: art.blueprint }, 'paper_architecture.pptx')}
-                            >
-                              <Presentation size={12} /> .pptx
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Bottom Import/Export Paths + Workspace File Tree */}
-            <div className="inspector-bottom">
-              <div className="ctx-status-row">
-                <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>3,000 篇语料库</span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: isProviderReady ? 'var(--sage)' : 'var(--amber)', fontWeight: 600 }}>
-                  <span className={`dot-inline ${isProviderReady ? 'online' : 'offline'}`} />
-                  {isProviderReady ? (lang === 'zh' ? '在线' : 'Online') : (lang === 'zh' ? '待配 Key' : 'No Key')}
-                </span>
-              </div>
-
-              <div className="io-path-box">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ color: 'var(--ink-primary)' }}>{lang === 'zh' ? '导入 / 导出文件位置' : 'Import / Export Paths'}</strong>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    style={{ height: 22, padding: '0 6px', fontSize: 11 }}
-                    onClick={() => api.revealPath(lastExportPath || exportsDir)}
-                  >
-                    <FolderOpen size={12} /> {lang === 'zh' ? '打开目录' : 'Open'}
-                  </button>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--ink-muted)' }}>{lang === 'zh' ? '导入来源：' : 'Imported: '}</span>
-                  <span
-                    className="io-path-line"
-                    style={{ cursor: lastImportPath ? 'pointer' : 'default', textDecoration: lastImportPath ? 'underline' : 'none' }}
-                    onClick={() => lastImportPath && api.revealPath(lastImportPath)}
-                  >
-                    {lastImportPath || (lang === 'zh' ? '点击导入选择本机 .docx / .tex / .pdf' : 'Not imported yet')}
-                  </span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--ink-muted)' }}>{lang === 'zh' ? '导出位置：' : 'Exported: '}</span>
-                  <span
-                    className="io-path-line"
-                    style={{ cursor: 'pointer', textDecoration: 'underline', color: 'var(--accent)' }}
-                    onClick={() => api.revealPath(lastExportPath || exportsDir)}
-                    title={lang === 'zh' ? '点击在资源管理器中定位文件' : 'Reveal in Explorer'}
-                  >
-                    {lastExportPath || exportsDir || 'local_data/exports'}
-                  </span>
-                </div>
-              </div>
-
-              <div className="tree-section">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <button className="tree-toggle" onClick={() => setTreeOpen((v) => !v)}>
-                    {treeOpen ? <ChevronDown size={13.5} /> : <ChevronRight size={13.5} />}
-                    <FolderOpen size={13.5} />
-                    <span>{texWorkspace ? `${texWorkspace.project_name}/` : (lang === 'zh' ? '工作区文件' : 'Workspace')}</span>
-                  </button>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    style={{ height: 22, padding: '0 6px', fontSize: 11 }}
-                    onClick={triggerOpenLatexFolder}
-                    title={lang === 'zh' ? '打开或直接拖入整个 LaTeX 论文文件夹' : 'Open LaTeX Folder'}
-                  >
-                    <FolderInput size={12} /> {lang === 'zh' ? '导入目录' : 'Folder'}
-                  </button>
-                </div>
-
-                {treeOpen && (
-                  <div className="tree-list" style={{ maxHeight: 240, overflowY: 'auto' }}>
-                    {texWorkspace ? (
-                      <>
-                        {texWorkspace.tex_files.map((f) => (
-                          <button
-                            key={f.rel}
-                            className="tree-row"
-                            style={{
-                              fontWeight: texWorkspace.active_file === f.rel ? 700 : 400,
-                              color: texWorkspace.active_file === f.rel ? 'var(--accent)' : undefined,
-                              background: texWorkspace.active_file === f.rel ? 'var(--accent-soft)' : undefined,
-                            }}
-                            onClick={() => handleOpenWorkspaceTex(f.rel)}
-                          >
-                            <FileText size={12.5} color="var(--accent)" style={{ flexShrink: 0 }} />
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.rel}</span>
-                          </button>
-                        ))}
-
-                        {texWorkspace.bib_files.map((bf) => (
-                          <button key={bf.rel} className="tree-row" onClick={() => openToolStudio('citations', false)}>
-                            <BookMarked size={12.5} color="var(--sage)" style={{ flexShrink: 0 }} />
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{bf.rel}</span>
-                          </button>
-                        ))}
-
-                        {texWorkspace.data_files.map((df) => (
-                          <button
-                            key={df.rel}
-                            className="tree-row"
-                            onClick={async () => {
-                              const r = await api.workspaceReadFile(df.rel);
-                              setExternalChart({ id: Date.now(), sub_mode: 'figure', csv_text: r.content, title: df.name });
-                              openToolStudio('charts', false);
-                            }}
-                          >
-                            <BarChart3 size={12.5} color="var(--amber)" style={{ flexShrink: 0 }} />
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{df.rel}</span>
-                          </button>
-                        ))}
-
-                        {texWorkspace.figures.length > 0 && (
-                          <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink-muted)', padding: '6px 4px 2px' }}>
-                            {lang === 'zh' ? `论文图片 (${texWorkspace.figures.length}) · 点名称改字` : `Figures (${texWorkspace.figures.length})`}
-                          </div>
-                        )}
-                        {texWorkspace.figures.map((fg) => (
-                          <div key={fg.rel} style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-                            <button
-                              className="tree-row"
-                              style={{ flex: 1, minWidth: 0 }}
-                              title={lang === 'zh' ? `点击在「安全改图文字」中打开 ${fg.rel}` : `Edit text in ${fg.rel}`}
-                              onClick={() => handleOpenWorkspaceFigureInPatcher(fg.rel)}
-                            >
-                              <Type size={12} color="var(--violet)" style={{ flexShrink: 0 }} />
-                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{fg.rel}</span>
-                            </button>
-                            <button
-                              className="icon-flat-btn"
-                              style={{ width: 22, height: 22, flexShrink: 0 }}
-                              title={lang === 'zh' ? `把 ${fg.name} 附带到左侧对话框发给 AI` : `Send ${fg.name} to AI Chat`}
-                              onClick={() => handleSendWorkspaceFigureToChat(fg.rel)}
-                            >
-                              <ImagePlus size={12} />
-                            </button>
-                          </div>
-                        ))}
-                      </>
-                    ) : (
-                      <>
-                        <button className="tree-row" onClick={() => openToolStudio('manuscript', false)}>
-                          <FileText size={13} color="var(--accent)" /> <span>manuscript.tex / .docx</span>
-                        </button>
-                        <button className="tree-row" onClick={() => openToolStudio('diagrams', false)}>
-                          <Network size={13} color="var(--accent)" /> <span>architecture.pptx</span>
-                        </button>
-                        <button className="tree-row" onClick={() => openToolStudio('charts', false)}>
-                          <BarChart3 size={13} color="var(--accent)" /> <span>figures_tables.csv</span>
-                        </button>
-                        <button className="tree-row" onClick={() => openToolStudio('patcher', false)}>
-                          <Type size={13} color="var(--accent)" /> <span>figure_patcher.svg</span>
-                        </button>
-                        <button className="tree-row" onClick={() => openToolStudio('citations', false)}>
-                          <BookMarked size={13} color="var(--accent)" /> <span>references.bib</span>
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          </aside>
         )}
       </div>
 

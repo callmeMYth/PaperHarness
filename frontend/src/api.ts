@@ -82,8 +82,21 @@ export async function downloadBlob(url: string, body: unknown, fallback: string)
   });
   if (!res.ok) throw new Error(await res.text());
   const blob = await res.blob();
-  const m = (res.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/);
-  return saveExportBlob(blob, m ? m[1] : fallback);
+  const cd = res.headers.get('Content-Disposition') || '';
+  const mUtf8 = cd.match(/filename\*=UTF-8''([^;]+)/i);
+  let headerName = '';
+  if (mUtf8) {
+    try {
+      headerName = decodeURIComponent(mUtf8[1].trim());
+    } catch {
+      headerName = '';
+    }
+  }
+  if (!headerName) {
+    const m = cd.match(/filename="([^"]+)"/);
+    if (m) headerName = m[1];
+  }
+  return saveExportBlob(blob, headerName || fallback);
 }
 
 export const api = {
@@ -128,22 +141,99 @@ export const api = {
     });
     return upload<any>('/api/workspace/import-files', fd);
   },
-  workspaceReadFile: (rel: string, expand_inputs = false) =>
-    req<any>(`/api/workspace/read-file?rel=${encodeURIComponent(rel)}&expand_inputs=${expand_inputs ? 'true' : 'false'}`, undefined, 'GET'),
-  workspaceSaveFile: (rel: string, content: string, preamble = '') =>
-    req<any>('/api/workspace/save-file', { rel, content, preamble }),
+  workspaceReadFile: (rel: string, expand_inputs = false, root_dir?: string) =>
+    req<any>(
+      `/api/workspace/read-file?rel=${encodeURIComponent(rel)}&expand_inputs=${expand_inputs ? 'true' : 'false'}${root_dir ? `&root_dir=${encodeURIComponent(root_dir)}` : ''}`,
+      undefined,
+      'GET',
+    ),
+  workspaceSaveFile: (rel: string, content: string, preamble = '', postamble = '', root_dir?: string) =>
+    req<any>('/api/workspace/save-file', { rel, content, preamble, postamble, root_dir }),
   workspaceFigurePatcher: (rel: string) => req<any>('/api/workspace/figure-patcher', { rel }),
   workspaceFigureDataUrl: (rel: string) => req<any>('/api/workspace/figure-data-url', { rel }),
+  workspaceActivate: (root_dir: string | null) => req<any>('/api/workspace/activate', { root_dir }),
+  workspaceFullPreview: (root_dir?: string, main_tex?: string) =>
+    req<any>(
+      `/api/workspace/full-preview?root_dir=${encodeURIComponent(root_dir || '')}&main_tex=${encodeURIComponent(main_tex || '')}`,
+      undefined,
+      'GET',
+    ),
+  pdfReaderInfo: (p: { doc_id?: string; workspace_root?: string; rel?: string }) => {
+    const qs = new URLSearchParams();
+    if (p.doc_id) qs.set('doc_id', p.doc_id);
+    if (p.workspace_root) qs.set('workspace_root', p.workspace_root);
+    if (p.rel) qs.set('rel', p.rel);
+    return req<any>(`/api/pdf-reader/info?${qs.toString()}`, undefined, 'GET');
+  },
+
+  // Full App State Persistence (Projects + Diagrams + Sessions)
+  loadAppState: () => req<any>('/api/state', undefined, 'GET'),
+  saveAppState: (payload: Record<string, any>) => req<any>('/api/state', payload),
+
+  // 3-Layer Transparent Memory System
+  memoryGet: () => req<any>('/api/memory', undefined, 'GET'),
+  memoryAdd: (content: string, category = 'preference') => req<any>('/api/memory', { content, category }),
+  memoryUpdate: (id: string, content: string, category?: string) =>
+    req<any>(`/api/memory/${encodeURIComponent(id)}`, { content, category }, 'PATCH'),
+  memoryDelete: (id: string) => req<any>(`/api/memory/${encodeURIComponent(id)}`, undefined, 'DELETE'),
+  memorySetAuto: (auto_extract: boolean) => req<any>('/api/memory/config', { auto_extract }),
+  memoryDeletePaper: (projectId: string) => req<any>(`/api/memory/paper/${encodeURIComponent(projectId)}`, undefined, 'DELETE'),
+
+  // GitHub Release Checker & 1.5MB Incremental Hot-Patch Updater
+  updateInfo: () => req<any>('/api/update/info', undefined, 'GET'),
+  updateCheck: () => req<any>('/api/update/check', undefined, 'GET'),
+  updateApply: (patch_url: string, version: string) => req<any>('/api/update/apply', { patch_url, version }),
+  updateRollback: () => req<any>('/api/update/rollback', {}),
+  updateRestart: () => req<any>('/api/update/restart', {}),
 
   formulaAnalyze: (text: string) => req<any>('/api/formula/analyze', { text }),
-  formulaRebuild: (blocks: any[], sync_refs = true) => req<any>('/api/formula/rebuild', { blocks, sync_refs }),
+  formulaRebuild: (blocks: any[], sync_refs = true, source_type = 'auto') =>
+    req<any>('/api/formula/rebuild', { blocks, sync_refs, source_type }),
 
   chartAnalyze: (csv_text: string) => req<any>('/api/charts/analyze', { csv_text }),
   chartRender: (p: any) => req<any>('/api/charts/render', p),
   tableGenerate: (p: any) => req<any>('/api/tables/generate', p),
 
   diagramRender: (blueprint: any) => req<{ svg: string }>('/api/diagrams/render', { blueprint }),
-  diagramAiAsset: (prompt: string) => req<any>('/api/diagrams/ai-asset', { prompt }),
+  diagramAiAsset: (prompt: string, provider_id?: string, model?: string, size = '1024x1024') =>
+    req<any>('/api/diagrams/ai-asset', { prompt, provider_id, model, size }),
+  diagramImageModels: () => req<{ models: any[] }>('/api/diagrams/image-models', undefined, 'GET'),
+  frameworkRender: (blueprint: any) => req<{ svg: string; blueprint: any }>('/api/diagrams/framework/render', { blueprint }),
+  draftAnalyze: (p: {
+    method_text: string;
+    aspect?: string;
+    include_title_banner?: boolean;
+    include_footer?: boolean;
+    venue_theme?: string;
+    density?: 'paper_clean' | 'balanced' | 'dense_mosaic';
+    custom_instruction?: string;
+    workspace_figures?: string[];
+  }) => req<any>('/api/diagrams/draft/analyze', p),
+  draftRender: (p: {
+    prompt: string;
+    provider_id?: string;
+    model?: string;
+    aspect?: string;
+    use_builtin_style_ref?: boolean;
+    reference_image_b64?: string;
+  }) => req<any>('/api/diagrams/draft/render', p),
+  draftEdit: (p: {
+    image_b64: string;
+    edit_instruction: string;
+    provider_id?: string;
+    model?: string;
+    aspect?: string;
+  }) => req<any>('/api/diagrams/draft/edit', p),
+  draftAutoFix: (p: {
+    image_b64: string;
+    part_a?: string;
+    part_b?: string;
+    provider_id?: string;
+    model?: string;
+    aspect?: string;
+  }) => req<any>('/api/diagrams/draft/auto-fix', p),
+  draftVerify: (p: { image_b64: string; region_count: number; part_a: string; part_b: string; part_c_prompt: string }) =>
+    req<any>('/api/diagrams/draft/verify', p),
 
   patcherInspect: (file: File) => {
     const fd = new FormData();
@@ -227,7 +317,16 @@ async function readSse(url: string, payload: unknown, onEvent: (evt: any) => voi
 }
 
 export const streamAgent = (
-  payload: { mode: string; text: string; instruction?: string; section?: string; venue?: string },
+  payload: {
+    mode: string;
+    text: string;
+    instruction?: string;
+    section?: string;
+    venue?: string;
+    source_type?: string;
+    section_index?: number;
+    section_name?: string;
+  },
   onEvent: (evt: any) => void,
 ) => readSse('/api/agent/stream', payload, onEvent);
 
@@ -242,6 +341,24 @@ export const streamDiagramAgents = (
   },
   onEvent: (evt: any) => void,
 ) => readSse('/api/diagrams/generate-stream', payload, onEvent);
+
+export const streamFrameworkAgents = (
+  payload: {
+    method_text: string;
+    venue_theme: string;
+    layout_preset?: string;
+    aspect?: string;
+    custom_colors?: Record<string, string>;
+    show_title_banner?: boolean;
+    show_footer_legend?: boolean;
+    generate_cell_illustrations?: boolean;
+    image_provider_id?: string;
+    image_model?: string;
+    workspace_figures?: string[];
+    draft_context?: string;
+  },
+  onEvent: (evt: any) => void,
+) => readSse('/api/diagrams/framework/generate-stream', payload, onEvent);
 
 export const streamOmniChat = (
   payload: {

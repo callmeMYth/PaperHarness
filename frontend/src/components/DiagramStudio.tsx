@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import { api, downloadBlob, saveTextFile, streamDiagramAgents } from '../api';
 import { I18nDict, Lang } from '../i18n';
-import { DiagramBlueprint } from '../types';
+import { DiagramBlueprint, ImageModelOption, SavedDiagramItem } from '../types';
+import { FrameworkStudioPane } from './FrameworkStudioPane';
 
 export interface DiagramRefinementPayload {
   id: number;
@@ -38,13 +39,21 @@ interface Props {
   lang: Lang;
   t: I18nDict;
   templates: Record<string, DiagramBlueprint>;
+  frameworkTemplates?: Record<string, DiagramBlueprint>;
   themes: string[];
   themeDefs?: Record<string, any>;
+  imageModels?: ImageModelOption[];
   manuscriptContent: string;
   workspaceFigures?: Array<{ rel: string; name: string }>;
+  savedDiagrams?: SavedDiagramItem[];
+  activeDiagramId?: string;
+  onSelectSavedDiagram?: (id: string) => void;
+  onDeleteSavedDiagram?: (id: string) => void;
+  onPersistDiagram?: (bp: DiagramBlueprint, asNew?: boolean) => void;
   externalDiagram?: { id: number; blueprint: DiagramBlueprint } | null;
   externalRefinement?: DiagramRefinementPayload | null;
   onSendSvgToPatcher: (svg: string) => void;
+  onSendRasterToPatcher?: (imageB64: string, width: number, height: number) => void;
   onOpenModelHub: () => void;
   onNotify: (msg: string) => void;
 }
@@ -598,19 +607,39 @@ export const DiagramStudio: React.FC<Props> = ({
   lang,
   t,
   templates,
+  frameworkTemplates,
   themes,
   themeDefs,
+  imageModels,
   manuscriptContent,
   workspaceFigures,
+  savedDiagrams,
+  activeDiagramId,
+  onSelectSavedDiagram,
+  onDeleteSavedDiagram,
+  onPersistDiagram,
   externalDiagram,
   externalRefinement,
   onSendSvgToPatcher,
+  onSendRasterToPatcher,
   onOpenModelHub,
   onNotify,
 }) => {
   const firstKey = Object.keys(templates || {})[0] || 'hierattn_cvpr';
+  const firstFwKey = Object.keys(frameworkTemplates || {})[0] || 'multimodal_vlm_mosaic';
   const [templateKey, setTemplateKey] = useState(firstKey);
-  const [blueprint, setBlueprint] = useState<DiagramBlueprint | null>(templates?.[firstKey] || null);
+  const initialSaved = savedDiagrams?.find((d) => d.id === activeDiagramId)?.blueprint || savedDiagrams?.[0]?.blueprint;
+  const isInitV3 = Boolean(initialSaved && (initialSaved.schema_version === 'framework_v3' || initialSaved.regions?.length));
+  const [studioMode, setStudioMode] = useState<'framework' | 'ai_draft' | 'classic'>(
+    initialSaved ? (isInitV3 ? 'framework' : 'classic') : 'framework',
+  );
+  const [frameworkBp, setFrameworkBp] = useState<DiagramBlueprint | null>(
+    isInitV3 ? initialSaved! : frameworkTemplates?.[firstFwKey] || null,
+  );
+  const [blueprint, setBlueprint] = useState<DiagramBlueprint | null>(
+    !isInitV3 && initialSaved ? initialSaved : templates?.[firstKey] || null,
+  );
+  const skipPersistRef = useRef(true);
   const [selected, setSelected] = useState<{ kind: 'node' | 'group'; id: string } | null>(null);
   const [dpi, setDpi] = useState<number>(600);
   const [concurrency, setConcurrency] = useState<number>(3);
@@ -640,11 +669,48 @@ export const DiagramStudio: React.FC<Props> = ({
     if (!blueprint && templates?.[firstKey]) {
       setBlueprint(templates[firstKey]);
     }
-  }, [templates]);
+    if (!frameworkBp && frameworkTemplates?.[firstFwKey]) {
+      setFrameworkBp(frameworkTemplates[firstFwKey]);
+    }
+  }, [templates, frameworkTemplates]);
+
+  useEffect(() => {
+    if (!activeDiagramId || !savedDiagrams?.length) return;
+    const hit = savedDiagrams.find((d) => d.id === activeDiagramId);
+    if (hit?.blueprint) {
+      skipPersistRef.current = true;
+      if (hit.blueprint.schema_version === 'framework_v3' || hit.blueprint.regions?.length) {
+        setFrameworkBp(hit.blueprint);
+        setStudioMode('framework');
+      } else {
+        setBlueprint(hit.blueprint);
+        setStudioMode('classic');
+      }
+      setSelected(null);
+    }
+  }, [activeDiagramId]);
+
+  // Auto-persist edited diagram back to disk state (debounced 800ms)
+  useEffect(() => {
+    if (studioMode !== 'classic' || !blueprint || !onPersistDiagram) return;
+    if (skipPersistRef.current) {
+      skipPersistRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => onPersistDiagram(blueprint, false), 800);
+    return () => window.clearTimeout(timer);
+  }, [blueprint, studioMode]);
 
   useEffect(() => {
     if (!externalDiagram?.blueprint) return;
-    setBlueprint(externalDiagram.blueprint);
+    skipPersistRef.current = true;
+    if (externalDiagram.blueprint.schema_version === 'framework_v3' || externalDiagram.blueprint.regions?.length) {
+      setFrameworkBp(externalDiagram.blueprint);
+      setStudioMode('framework');
+    } else {
+      setBlueprint(externalDiagram.blueprint);
+      setStudioMode('classic');
+    }
     setSelected(null);
   }, [externalDiagram?.id]);
 
@@ -775,7 +841,9 @@ export const DiagramStudio: React.FC<Props> = ({
           } else if (evt.type === 'worker_done') {
             setWorkers((prev) => prev.map((w) => (w.id === evt.id ? { ...w, name: evt.name || w.name, detail: evt.detail, status: 'done' } : w)));
           } else if (evt.type === 'candidate') {
+            skipPersistRef.current = true;
             setBlueprint(evt.blueprint);
+            onPersistDiagram?.(evt.blueprint, true);
             setSelected(null);
             if (evt.audit_note) setAuditNote(evt.audit_note);
           } else if (evt.type === 'worker_error') {
@@ -799,15 +867,127 @@ export const DiagramStudio: React.FC<Props> = ({
   };
 
   const lblFs = Math.max(10, blueprint.font_size - 3);
+  const modeSwitcherBar = (
+    <div style={{ padding: '7px 18px', background: 'var(--bg-subtle)', borderBottom: '1px solid var(--border-hairline)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <div className="segmented">
+          <button
+            className={`seg-btn ${studioMode === 'framework' ? 'active' : ''}`}
+            onClick={() => setStudioMode('framework')}
+            title="非对称三层顶刊框架图 · 全部形状、OMML 原生公式、原生图表与原生表格 1:1 可编辑导出 .pptx"
+          >
+            ★ V3 可编辑框架图 (原生 PPTX)
+          </button>
+          <button
+            className={`seg-btn ${studioMode === 'ai_draft' ? 'active' : ''}`}
+            onClick={() => setStudioMode('ai_draft')}
+            title="论文全文解析 → 非对称英文提示词 → GPT-Image / 千问一键生图 + VLM 质检 + 转可编辑 PPTX"
+          >
+            ⚡ AI 快速草图 (GPT-Image / 千问)
+          </button>
+          <button
+            className={`seg-btn ${studioMode === 'classic' ? 'active' : ''}`}
+            onClick={() => setStudioMode('classic')}
+            title="经典拖拽方框与正交连线模式"
+          >
+            ◇ 经典连线画布
+          </button>
+        </div>
+      </div>
+      {savedDiagrams && savedDiagrams.length > 0 && (
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <select
+            className="select"
+            style={{ width: 210, height: 30, padding: '0 8px', borderColor: 'var(--accent-border)', background: 'var(--accent-soft)', fontSize: 12 }}
+            value={activeDiagramId || savedDiagrams[0]?.id || ''}
+            onChange={(e) => onSelectSavedDiagram?.(e.target.value)}
+            title={lang === 'zh' ? '已自动保存到本机的流程图历史（重启软件不丢失）' : 'Saved diagrams persisted on disk'}
+          >
+            {savedDiagrams.map((sd) => (
+              <option key={sd.id} value={sd.id}>
+                ★ {sd.title.slice(0, 26)}
+              </option>
+            ))}
+          </select>
+          {onDeleteSavedDiagram && activeDiagramId && (
+            <button
+              className="btn btn-ghost btn-sm"
+              style={{ height: 30, padding: '0 6px' }}
+              title={lang === 'zh' ? '删除当前已保存的流程图' : 'Delete saved diagram'}
+              onClick={() => onDeleteSavedDiagram(activeDiagramId)}
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  if ((studioMode === 'framework' || studioMode === 'ai_draft') && frameworkBp) {
+    return (
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--bg-canvas)' }}>
+        {modeSwitcherBar}
+        <FrameworkStudioPane
+          lang={lang}
+          mode={studioMode}
+          frameworkTemplates={frameworkTemplates || {}}
+          themes={themes}
+          imageModels={imageModels || []}
+          manuscriptContent={manuscriptContent}
+          workspaceFigures={workspaceFigures || []}
+          blueprint={frameworkBp}
+          onChangeBlueprint={(bp, asNew) => {
+            setFrameworkBp(bp);
+            onPersistDiagram?.(bp, Boolean(asNew));
+          }}
+          onSwitchToFramework={() => setStudioMode('framework')}
+          onSendSvgToPatcher={onSendSvgToPatcher}
+          onSendRasterToPatcher={(b64, w, h) => onSendRasterToPatcher?.(b64, w, h)}
+          onOpenModelHub={onOpenModelHub}
+          onNotify={onNotify}
+        />
+      </div>
+    );
+  }
 
   return (
     <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--bg-canvas)' }}>
+      {modeSwitcherBar}
       {/* TOP TOOLBAR: MULTI-AGENT CONCURRENCY + 1:1 PPTX / HIGH-DPI EXPORT */}
       <div style={{ padding: '10px 20px', background: 'var(--bg-paper)', borderBottom: '1px solid var(--border-hairline)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {savedDiagrams && savedDiagrams.length > 0 && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <select
+                className="select"
+                style={{ width: 196, height: 34, padding: '0 8px', borderColor: 'var(--accent-border)', background: 'var(--accent-soft)' }}
+                value={activeDiagramId || savedDiagrams[0]?.id || ''}
+                onChange={(e) => onSelectSavedDiagram?.(e.target.value)}
+                title={lang === 'zh' ? '已自动保存到本机的流程图历史（重启软件不丢失）' : 'Saved diagrams persisted on disk'}
+              >
+                {savedDiagrams.map((sd) => (
+                  <option key={sd.id} value={sd.id}>
+                    ★ {sd.title.slice(0, 26)}
+                  </option>
+                ))}
+              </select>
+              {onDeleteSavedDiagram && activeDiagramId && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  style={{ height: 34, padding: '0 7px' }}
+                  title={lang === 'zh' ? '删除当前已保存的流程图' : 'Delete saved diagram'}
+                  onClick={() => onDeleteSavedDiagram(activeDiagramId)}
+                >
+                  <Trash2 size={13} />
+                </button>
+              )}
+            </div>
+          )}
+
           <select
             className="select"
-            style={{ width: 205 }}
+            style={{ width: 185, height: 34, padding: '0 8px' }}
             value={templateKey}
             onChange={(e) => {
               const k = e.target.value;
@@ -818,9 +998,9 @@ export const DiagramStudio: React.FC<Props> = ({
               }
             }}
           >
-            <option value="hierattn_cvpr">HierAttn-Net (CVPR)</option>
-            <option value="diffusion_neurips">DiT + Adapter (NeurIPS)</option>
-            <option value="agent_icml">Agent 闭环 (ICML)</option>
+            <option value="hierattn_cvpr">模板: HierAttn (CVPR)</option>
+            <option value="diffusion_neurips">模板: DiT (NeurIPS)</option>
+            <option value="agent_icml">模板: Agent (ICML)</option>
           </select>
 
           <select className="select" style={{ width: 162, height: 34, padding: '0 8px' }} value={blueprint.venue_theme} onChange={(e) => setBlueprint({ ...blueprint, venue_theme: e.target.value })}>

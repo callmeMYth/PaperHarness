@@ -49,14 +49,8 @@ _PRESET_SPECS: list[tuple[str, str, str, str, str]] = [
     ("minimax", "MiniMax", "domestic", "openai", "https://api.minimax.chat/v1"),
     ("qianfan", "百度智能云 · 千帆", "domestic", "openai", "https://qianfan.baidubce.com/v2"),
     ("stepfun", "阶跃星辰 (StepFun)", "domestic", "openai", "https://api.stepfun.com/v1"),
-    # 国外主流 & Claude 第三方适配
-    ("anthropic", "Anthropic (Claude 官方)", "international", "anthropic", "https://api.anthropic.com/v1"),
-    ("claude_relay", "Claude 第三方中转 (Anthropic 协议)", "international", "anthropic_relay", ""),
-    ("openai", "OpenAI", "international", "openai", "https://api.openai.com/v1"),
-    ("gemini", "Google Gemini", "international", "openai", "https://generativelanguage.googleapis.com/v1beta/openai"),
-    ("openrouter", "OpenRouter", "international", "openai", "https://openrouter.ai/api/v1"),
-    ("xai", "xAI (Grok)", "international", "openai", "https://api.x.ai/v1"),
-    ("groq", "Groq", "international", "openai", "https://api.groq.com/openai/v1"),
+    # 第三方（统一入口，自动适配 Claude / Gemini / OpenAI 协议）
+    ("claude_relay", "第三方", "international", "anthropic_relay", ""),
     # 本地隐私部署
     ("ollama", "Ollama (本机)", "local", "openai", "http://127.0.0.1:11434/v1"),
     ("lmstudio", "LM Studio (本机)", "local", "openai", "http://127.0.0.1:1234/v1"),
@@ -123,7 +117,7 @@ def load_settings() -> dict[str, Any]:
             sp = saved_map[pid]
             merged.append({
                 "id": pid,
-                "name": sp.get("name") or dp["name"],
+                "name": dp["name"],
                 "region": dp["region"],
                 "protocol": sp.get("protocol") or dp["protocol"],
                 "base_url": sp.get("base_url") if sp.get("base_url") is not None else dp["base_url"],
@@ -133,9 +127,9 @@ def load_settings() -> dict[str, Any]:
             })
         else:
             merged.append(dp)
-    # Append user-added custom 3rd-party relays
+    # Append user-added custom 3rd-party relays (or retired presets only if user saved a key on them)
     for p in saved.get("providers", []):
-        if p["id"] not in defaults:
+        if p["id"] not in defaults and (p.get("region") == "custom" or p.get("api_key")):
             merged.append(p)
 
     saved["providers"] = merged

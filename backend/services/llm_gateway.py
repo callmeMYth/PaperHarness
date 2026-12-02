@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -145,6 +146,7 @@ def _format_messages_openai(system_prompt: str, messages: list[dict[str, Any]]) 
 
 
 def _format_messages_anthropic(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Format messages using official Anthropic Messages API content-block arrays."""
     out: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role", "user")
@@ -152,15 +154,14 @@ def _format_messages_anthropic(messages: list[dict[str, Any]]) -> list[dict[str,
             continue
         text = str(msg.get("content") or "")
         images = msg.get("images") or []
+        blocks: list[dict[str, Any]] = []
         if images and role == "user":
-            blocks: list[dict[str, Any]] = []
             for img in images:
                 mime, b64 = _split_data_url(str(img))
                 blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
+        if text or not blocks:
             blocks.append({"type": "text", "text": text or "请查看这张图片"})
-            out.append({"role": role, "content": blocks})
-        else:
-            out.append({"role": role, "content": text})
+        out.append({"role": role, "content": blocks})
     return out
 
 
@@ -328,52 +329,60 @@ async def _raw_stream_multimodal_events(
 
             last_err = ""
             for p_idx, g_payload in enumerate(payload_variants):
-                async with client.stream("POST", ep_sse, headers=hdrs, json=g_payload) as resp:
-                    ctype = (resp.headers.get("content-type") or "").lower()
-                    if resp.status_code == 400 and enable_thinking and p_idx == 0:
-                        body = await resp.aread()
-                        last_err = f"HTTP 400: {body.decode('utf-8', 'ignore')[:220]}"
-                        continue
-                    if resp.status_code >= 400:
-                        body = await resp.aread()
-                        last_err = f"Gemini API HTTP {resp.status_code} ({ep_sse}): {body.decode('utf-8', 'ignore')[:260]}"
-                        if resp.status_code == 404:
+                for attempt in range(4):
+                    async with client.stream("POST", ep_sse, headers=hdrs, json=g_payload) as resp:
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if resp.status_code in (429, 502, 503, 529) and attempt < 3:
+                            body = await resp.aread()
+                            last_err = f"HTTP {resp.status_code}: {body.decode('utf-8', 'ignore')[:180]}"
+                            await asyncio.sleep(1.0 * (attempt + 1))
+                            continue
+                        if resp.status_code == 400 and enable_thinking and p_idx == 0:
+                            body = await resp.aread()
+                            last_err = f"HTTP 400: {body.decode('utf-8', 'ignore')[:220]}"
                             break
-                        raise RuntimeError(last_err)
-                    if "text/html" in ctype:
-                        last_err = f"接口 {ep_sse} 返回了网页 HTML"
-                        break
-                    if "application/json" in ctype and "event-stream" not in ctype:
-                        body = await resp.aread()
-                        obj = json.loads(body.decode("utf-8", "ignore"))
-                        items = obj if isinstance(obj, list) else [obj]
-                        for item in items:
-                            if isinstance(item, dict):
-                                if "error" in item:
-                                    raise RuntimeError(f"Gemini API 错误：{item['error']}")
-                                for ev in _extract_events_from_json_chunk(item):
+                        if resp.status_code >= 400:
+                            body = await resp.aread()
+                            hint = "（上游限流/拥堵，已自动重试 3 次）" if resp.status_code in (429, 502, 503, 529) else ""
+                            last_err = f"Gemini API HTTP {resp.status_code} ({ep_sse}){hint}: {body.decode('utf-8', 'ignore')[:220]}"
+                            if resp.status_code == 404:
+                                break
+                            raise RuntimeError(last_err)
+                        if "text/html" in ctype:
+                            last_err = f"接口 {ep_sse} 返回了网页 HTML"
+                            break
+                        if "application/json" in ctype and "event-stream" not in ctype:
+                            body = await resp.aread()
+                            obj = json.loads(body.decode("utf-8", "ignore"))
+                            items = obj if isinstance(obj, list) else [obj]
+                            for item in items:
+                                if isinstance(item, dict):
+                                    if "error" in item:
+                                        raise RuntimeError(f"Gemini API 错误：{item['error']}")
+                                    for ev in _extract_events_from_json_chunk(item):
+                                        yield ev
+                            return
+                        yielded_any = False
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if not raw or raw == "[DONE]":
+                                continue
+                            try:
+                                evt = json.loads(raw)
+                                if "error" in evt and not evt.get("candidates"):
+                                    raise RuntimeError(f"Gemini API 流错误：{evt['error']}")
+                                for ev in _extract_events_from_json_chunk(evt):
+                                    yielded_any = True
                                     yield ev
-                        return
-                    yielded_any = False
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line[5:].strip()
-                        if not raw or raw == "[DONE]":
-                            continue
-                        try:
-                            evt = json.loads(raw)
-                            if "error" in evt and not evt.get("candidates"):
-                                raise RuntimeError(f"Gemini API 流错误：{evt['error']}")
-                            for ev in _extract_events_from_json_chunk(evt):
-                                yielded_any = True
-                                yield ev
-                        except RuntimeError:
-                            raise
-                        except Exception:
-                            continue
-                    if yielded_any:
-                        return
+                            except RuntimeError:
+                                raise
+                            except Exception:
+                                continue
+                        if yielded_any:
+                            return
+                        break
             # Fallback to non-stream `:generateContent` if SSE stream wasn't supported by relay
             r_sync = await client.post(ep_sync, headers=hdrs, json=payload_variants[-1])
             if r_sync.status_code >= 400:
@@ -385,87 +394,103 @@ async def _raw_stream_multimodal_events(
                 yield ev
             return
 
-        if protocol in ("anthropic", "anthropic_relay"):
-            base_payload: dict[str, Any] = {
+        use_anthropic = protocol == "anthropic" or (
+            protocol == "anthropic_relay" and ("claude" in model.lower() or "anthropic" in model.lower())
+        )
+        if use_anthropic:
+            system_blocks = [{"type": "text", "text": system_prompt}] if system_prompt else []
+            # Clean official Anthropic Messages API payload (compatible with adaptive-thinking models like claude-fable-5-2 AND standard Claude 3.5/3.7/4)
+            clean_payload: dict[str, Any] = {
                 "model": model,
                 "max_tokens": 8192 if enable_thinking else 4096,
-                "system": system_prompt,
+                "system": system_blocks,
                 "messages": _format_messages_anthropic(messages),
                 "stream": True,
             }
-            if enable_thinking:
-                base_payload["thinking"] = {"type": "enabled", "budget_tokens": 4096}
-            else:
-                base_payload["temperature"] = temperature
+            if not enable_thinking:
+                clean_payload["temperature"] = temperature
 
             endpoints = _candidate_endpoint(base_url, "/messages")
             header_sets = _anthropic_headers_variants(api_key, protocol)
-            payload_variants = [base_payload]
-            if enable_thinking:
-                fallback_p = {k: v for k, v in base_payload.items() if k != "thinking"}
-                fallback_p["max_tokens"] = 4096
-                fallback_p["temperature"] = temperature
-                payload_variants.append(fallback_p)
+            payload_variants = [clean_payload]
+            if enable_thinking and protocol == "anthropic":
+                # Official Anthropic endpoint accepts explicit thinking budget; fallback to clean adaptive payload on 400
+                explicit_th = {**clean_payload, "thinking": {"type": "enabled", "budget_tokens": 4096}}
+                payload_variants = [explicit_th, clean_payload]
 
             last_err = ""
             for ep in endpoints:
                 for hdrs in header_sets:
                     for p_idx, payload in enumerate(payload_variants):
-                        async with client.stream("POST", ep, headers=hdrs, json=payload) as resp:
-                            ctype = (resp.headers.get("content-type") or "").lower()
-                            if resp.status_code == 400 and enable_thinking and p_idx == 0:
-                                body = await resp.aread()
-                                last_err = f"HTTP 400: {body.decode('utf-8', 'ignore')[:220]}"
-                                continue  # Retry cleanly without `thinking` if model doesn't support it
-                            if resp.status_code in (401, 403, 404) and protocol == "anthropic_relay":
-                                body = await resp.aread()
-                                last_err = f"HTTP {resp.status_code} ({ep}): {body.decode('utf-8', 'ignore')[:220]}"
-                                break
-                            if resp.status_code >= 400:
-                                body = await resp.aread()
-                                raise RuntimeError(f"Claude API HTTP {resp.status_code} ({ep}): {body.decode('utf-8', 'ignore')[:260]}")
-                            if "text/html" in ctype:
-                                body = await resp.aread()
-                                last_err = f"接口 {ep} 返回了网页 HTML 而非模型数据流（请确认 Base URL 或中转站路径）"
-                                break
-                            if "application/json" in ctype and "event-stream" not in ctype:
-                                body = await resp.aread()
-                                txt = body.decode("utf-8", "ignore").strip()
-                                if txt.startswith("<"):
-                                    last_err = f"接口 {ep} 返回了网页 HTML 而非模型数据流"
+                        for attempt in range(4):
+                            async with client.stream("POST", ep, headers=hdrs, json=payload) as resp:
+                                ctype = (resp.headers.get("content-type") or "").lower()
+                                if resp.status_code in (429, 502, 503, 529) and attempt < 3:
+                                    body = await resp.aread()
+                                    last_err = f"HTTP {resp.status_code} ({ep}): {body.decode('utf-8', 'ignore')[:180]}"
+                                    ra = resp.headers.get("retry-after")
+                                    wait_s = min(6.0, float(ra)) if (ra and ra.isdigit()) else (1.0 * (attempt + 1))
+                                    await asyncio.sleep(wait_s)
+                                    continue
+                                if resp.status_code == 400 and p_idx == 0 and len(payload_variants) > 1:
+                                    body = await resp.aread()
+                                    last_err = f"HTTP 400: {body.decode('utf-8', 'ignore')[:220]}"
                                     break
-                                obj = json.loads(txt)
-                                if "error" in obj:
-                                    raise RuntimeError(f"Claude API 错误：{obj['error']}")
-                                for ev in _extract_events_from_json_chunk(obj):
-                                    yield ev
-                                return
-                            yielded_any = False
-                            raw_preview: list[str] = []
-                            async for line in resp.aiter_lines():
-                                if len(raw_preview) < 4 and line.strip():
-                                    raw_preview.append(line.strip()[:160])
-                                if not line.startswith("data:"):
-                                    continue
-                                raw = line[5:].strip()
-                                if not raw or raw == "[DONE]":
-                                    continue
-                                try:
-                                    evt = json.loads(raw)
-                                    if evt.get("type") == "error" or ("error" in evt and not evt.get("choices")):
-                                        raise RuntimeError(f"API 流错误：{evt.get('error') or evt}")
-                                    for ev in _extract_events_from_json_chunk(evt):
-                                        yielded_any = True
+                                if resp.status_code in (401, 403, 404) and protocol == "anthropic_relay":
+                                    body = await resp.aread()
+                                    last_err = f"HTTP {resp.status_code} ({ep}): {body.decode('utf-8', 'ignore')[:220]}"
+                                    break
+                                if resp.status_code >= 400:
+                                    body = await resp.aread()
+                                    hint = "（上游中转线路瞬时限流/拥堵，已自动重试 3 次，可稍后再试或临时切至其他模型）" if resp.status_code in (429, 502, 503, 529) else ""
+                                    raise RuntimeError(f"Claude API HTTP {resp.status_code} ({ep}){hint}: {body.decode('utf-8', 'ignore')[:220]}")
+                                if "text/html" in ctype:
+                                    body = await resp.aread()
+                                    last_err = f"接口 {ep} 返回了网页 HTML 而非模型数据流（请确认 Base URL 或中转站路径）"
+                                    break
+                                if "application/json" in ctype and "event-stream" not in ctype:
+                                    body = await resp.aread()
+                                    txt = body.decode("utf-8", "ignore").strip()
+                                    if txt.startswith("<"):
+                                        last_err = f"接口 {ep} 返回了网页 HTML 而非模型数据流"
+                                        break
+                                    obj = json.loads(txt)
+                                    if "error" in obj:
+                                        raise RuntimeError(f"Claude API 错误：{obj['error']}")
+                                    for ev in _extract_events_from_json_chunk(obj):
                                         yield ev
-                                except RuntimeError:
-                                    raise
-                                except Exception:
-                                    continue
-                            if not yielded_any and raw_preview and raw_preview[0].startswith("<"):
-                                last_err = f"接口 {ep} 返回了网页 HTML，未输出模型内容"
-                                break
-                            return
-            raise RuntimeError(f"Claude 第三方中转连接失败：{last_err or '未获取到有效响应'}")
+                                    return
+                                yielded_any = False
+                                raw_preview: list[str] = []
+                                async for line in resp.aiter_lines():
+                                    if len(raw_preview) < 4 and line.strip():
+                                        raw_preview.append(line.strip()[:160])
+                                    if not line.startswith("data:"):
+                                        continue
+                                    raw = line[5:].strip()
+                                    if not raw or raw == "[DONE]":
+                                        continue
+                                    try:
+                                        evt = json.loads(raw)
+                                        if evt.get("type") == "error" or ("error" in evt and not evt.get("choices")):
+                                            raise RuntimeError(f"API 流错误：{evt.get('error') or evt}")
+                                        for ev in _extract_events_from_json_chunk(evt):
+                                            yielded_any = True
+                                            yield ev
+                                    except RuntimeError:
+                                        raise
+                                    except Exception:
+                                        continue
+                                if not yielded_any and raw_preview and raw_preview[0].startswith("<"):
+                                    last_err = f"接口 {ep} 返回了网页 HTML，未输出模型内容"
+                                    break
+                                return
+                        else:
+                            continue
+                        if last_err.startswith("HTTP 400:"):
+                            continue
+                        break
+            raise RuntimeError(f"第三方连接失败：{last_err or '未获取到有效响应'}")
 
         # OpenAI-compatible protocol (supports vision `image_url` blocks & reasoning_content natively)
         headers = {"content-type": "application/json"}
@@ -577,48 +602,321 @@ async def complete_llm_text(
     return "".join(parts)
 
 
-async def generate_ai_image_b64(prompt: str, size: str = "512x512") -> dict[str, Any]:
-    prov, model = resolve_role_provider("image")
-    if not prov or not prov.get("api_key") or not model:
+def _is_dashscope_image_route(prov: dict[str, Any], model: str) -> bool:
+    base = str(prov.get("base_url") or "").lower()
+    m = (model or "").lower()
+    if "dashscope.aliyuncs.com" in base or ".maas.aliyuncs.com" in base:
+        return True
+    if prov.get("id") == "dashscope" and any(k in m for k in ("qwen-image", "wan", "z-image")):
+        return True
+    return False
+
+
+def _dashscope_multimodal_url(base_url: str) -> str:
+    root = re.sub(r"/(compatible-mode|api)/v1.*$", "", base_url.strip().rstrip("/"))
+    root = re.sub(r"/v1$", "", root)
+    return f"{root}/api/v1/services/aigc/multimodal-generation/generation"
+
+
+def _dashscope_size(size: str) -> str:
+    s = (size or "1024x1024").strip().lower().replace("×", "x")
+    mapping = {
+        "1664x928": "1664*928",
+        "1536x1024": "1472*1104",
+        "1472x1104": "1472*1104",
+        "1472x1140": "1472*1140",
+        "1328x1328": "1328*1328",
+        "1024x1024": "1024*1024",
+        "512x512": "1024*1024",
+    }
+    if s in mapping:
+        return mapping[s]
+    return s.replace("x", "*")
+
+
+def _openai_image_size(size: str) -> str:
+    """Normalize custom aspect sizes (e.g., 1664x928 / 1472x1104) to GPT-Image supported presets."""
+    s = (size or "1024x1024").strip().lower().replace("×", "x").replace("*", "x")
+    if s in ("1024x1024", "1536x1024", "1024x1536"):
+        return s
+    if s in ("1664x928", "1472x1104", "1472x1140", "1792x1024"):
+        return "1536x1024"
+    return "1536x1024" if "x" in s and int(s.split("x")[0]) > int(s.split("x")[1]) else "1024x1024"
+
+
+def list_configured_image_models() -> list[dict[str, str]]:
+    """Return all configured providers + image-capable models for quick switching in DiagramStudio."""
+    cfg = load_settings()
+    out: list[dict[str, str]] = []
+    img_kw = ("image", "wan", "flux", "dall", "imagen", "sdxl", "kolors", "cogview")
+    seen: set[tuple[str, str]] = set()
+    # Active routed image model first
+    cur_r = cfg.get("routing", {}).get("image") or {}
+    cur_pid = str(cur_r.get("provider_id") or "")
+    cur_m = str(cur_r.get("model") or "")
+    for p in cfg.get("providers", []):
+        if not p.get("api_key") and p.get("region") != "local":
+            continue
+        pid = p["id"]
+        pname = p.get("name", pid)
+        candidates = [m for m in (p.get("models") or []) if any(k in m.lower() for k in img_kw)]
+        if pid == cur_pid and cur_m and cur_m not in candidates:
+            candidates.insert(0, cur_m)
+        if not candidates and p.get("default_model") and any(k in p["default_model"].lower() for k in img_kw):
+            candidates.append(p["default_model"])
+        for m in candidates[:12]:
+            key = (pid, m)
+            if key not in seen:
+                seen.add(key)
+                out.append({
+                    "provider_id": pid,
+                    "provider_name": pname,
+                    "model": m,
+                    "active": "true" if (pid == cur_pid and m == cur_m) else "false",
+                })
+    # Sort active first, then pro/2.6 models higher
+    out.sort(key=lambda x: (0 if x["active"] == "true" else 1, 0 if ("pro" in x["model"].lower() or "2.6" in x["model"].lower()) else 1))
+    return out
+
+
+async def generate_ai_image_b64(
+    prompt: str,
+    size: str = "1024x1024",
+    reference_images: list[str] | None = None,
+    provider_id: str | None = None,
+    model_override: str | None = None,
+) -> dict[str, Any]:
+    """Multi-protocol AI image generation supporting DashScope/MaaS Qwen-Image & OpenAI/Relay GPT-Image."""
+    cfg = load_settings()
+    if provider_id:
+        prov = next((p for p in cfg["providers"] if p["id"] == provider_id), None)
+        model = (model_override or (prov.get("default_model") if prov else "") or "").strip()
+        if not model and prov and prov.get("models"):
+            model = prov["models"][0]
+    else:
+        prov, model = resolve_role_provider("image")
+        if model_override:
+            model = model_override.strip()
+
+    if not prov or (not prov.get("api_key") and prov.get("region") != "local") or not model:
         return {"ok": False, "reason": "no_image_api_key"}
-    url = _normalize_base(prov["base_url"]) + "/images/generations"
-    headers = {"Authorization": f"Bearer {prov['api_key']}", "Content-Type": "application/json"}
-    payload = {"model": model, "prompt": prompt, "size": size, "n": 1, "response_format": "b64_json"}
+
+    refs = [r.strip() for r in (reference_images or []) if isinstance(r, str) and r.strip()]
+    api_key = prov.get("api_key", "")
+    headers_json = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            r = await client.post(url, headers=headers, json=payload)
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            # --- Route 1: Aliyun DashScope / MaaS Native Multimodal Image API (qwen-image-3.0-pro, wan2.7, etc.) ---
+            if _is_dashscope_image_route(prov, model):
+                url = _dashscope_multimodal_url(prov["base_url"])
+                ds_sz = _dashscope_size(size)
+
+                async def _call_dashscope(use_refs: bool) -> httpx.Response:
+                    content_blocks: list[dict[str, Any]] = []
+                    if use_refs:
+                        for rf in refs[:2]:
+                            data_url = rf if rf.startswith("data:") or rf.startswith("http") else f"data:image/png;base64,{rf}"
+                            content_blocks.append({"image": data_url})
+                    content_blocks.append({"text": prompt})
+                    payload = {
+                        "model": model,
+                        "input": {"messages": [{"role": "user", "content": content_blocks}]},
+                        "parameters": {"size": ds_sz, "watermark": False},
+                    }
+                    return await client.post(url, headers=headers_json, json=payload)
+
+                # Only DashScope image-edit models accept reference image input; pure T2I models (e.g. qwen-image-3.0-pro) hang if given an image block!
+                dashscope_supports_ref = bool(refs) and ("edit" in model.lower())
+                r = await _call_dashscope(use_refs=dashscope_supports_ref)
+                if r.status_code >= 400 and dashscope_supports_ref:
+                    r = await _call_dashscope(use_refs=False)
+                if r.status_code >= 400:
+                    return {"ok": False, "reason": f"DashScope HTTP {r.status_code}: {r.text[:220]}"}
+
+                data = r.json()
+                img_url = ""
+                choices = (data.get("output") or {}).get("choices") or []
+                for ch in choices:
+                    for blk in (ch.get("message") or {}).get("content") or []:
+                        if isinstance(blk, dict) and blk.get("image"):
+                            img_url = str(blk["image"])
+                            break
+                if not img_url:
+                    results = (data.get("output") or {}).get("results") or []
+                    if results and isinstance(results[0], dict):
+                        img_url = str(results[0].get("url") or "")
+                if not img_url:
+                    return {"ok": False, "reason": f"千问生图未返回图片地址: {str(data)[:180]}"}
+                if img_url.startswith("data:image"):
+                    _, b64_raw = _split_data_url(img_url)
+                    return {"ok": True, "b64": b64_raw, "mime": "image/png", "provider": prov["name"], "model": model}
+                img_r = await client.get(img_url)
+                if img_r.status_code >= 400:
+                    return {"ok": False, "reason": f"下载生成图片失败 HTTP {img_r.status_code}"}
+                return {
+                    "ok": True,
+                    "b64": base64.b64encode(img_r.content).decode("ascii"),
+                    "mime": img_r.headers.get("content-type", "image/png").split(";")[0],
+                    "provider": prov["name"],
+                    "model": model,
+                }
+
+            # --- Route 2: OpenAI / GPT-Image / Relay (/images/edits with ref -> /images/generations) ---
+            base = _normalize_base(prov["base_url"])
+            oai_size = _openai_image_size(size)
+            r: httpx.Response | None = None
+            if refs:
+                try:
+                    files_list = []
+                    for idx, rf in enumerate(refs[:2]):
+                        mime, b64_raw = _split_data_url(rf) if rf.startswith("data:") else ("image/png", rf)
+                        ext = "jpg" if "jpeg" in mime else "png"
+                        files_list.append(("image", (f"ref_{idx}.{ext}", base64.b64decode(b64_raw), mime)))
+                    r_edit = await client.post(
+                        f"{base}/images/edits",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        data={"model": model, "prompt": prompt, "size": oai_size},
+                        files=files_list,
+                    )
+                    if r_edit.status_code < 400:
+                        r = r_edit
+                except Exception:
+                    r = None
+
+            if r is None:
+                is_gpt_image = "gpt-image" in model.lower()
+                payload: dict[str, Any] = {"model": model, "prompt": prompt, "size": oai_size, "n": 1}
+                if not is_gpt_image:
+                    payload["response_format"] = "b64_json"
+                r = await client.post(f"{base}/images/generations", headers=headers_json, json=payload)
+                if r.status_code >= 400 and "response_format" in payload:
+                    payload.pop("response_format", None)
+                    r = await client.post(f"{base}/images/generations", headers=headers_json, json=payload)
+                if r.status_code == 404 and is_gpt_image and not model.endswith("-1k"):
+                    # Some GPT-Image relays expose `<model>-1k` on /images/generations while `<model>` is on /images/edits
+                    payload_1k = {**payload, "model": f"{model}-1k"}
+                    r_1k = await client.post(f"{base}/images/generations", headers=headers_json, json=payload_1k)
+                    if r_1k.status_code < 400:
+                        r = r_1k
+                        model = f"{model}-1k"
+
             if r.status_code >= 400:
-                return {"ok": False, "reason": f"HTTP {r.status_code}: {r.text[:180]}"}
-            item = (r.json().get("data") or [{}])[0]
+                return {"ok": False, "reason": f"HTTP {r.status_code}: {r.text[:220]}"}
+            j = r.json()
+            item = (j.get("data") or [{}])[0]
             if item.get("b64_json"):
-                return {"ok": True, "b64": item["b64_json"], "mime": "image/png"}
+                return {"ok": True, "b64": item["b64_json"], "mime": "image/png", "provider": prov["name"], "model": model}
             if item.get("url"):
                 img_r = await client.get(item["url"])
-                return {"ok": True, "b64": base64.b64encode(img_r.content).decode(), "mime": "image/png"}
+                if img_r.status_code >= 400:
+                    return {"ok": False, "reason": f"下载生成图片失败 HTTP {img_r.status_code}"}
+                return {
+                    "ok": True,
+                    "b64": base64.b64encode(img_r.content).decode("ascii"),
+                    "mime": img_r.headers.get("content-type", "image/png").split(";")[0],
+                    "provider": prov["name"],
+                    "model": model,
+                }
             return {"ok": False, "reason": "图像接口未返回内容"}
     except Exception as e:
         return {"ok": False, "reason": str(e)}
 
 
-# ---------- Structured Edit Extraction & Local Deterministic Preview ----------
+# ---------- Structured Edit Extraction & Section-Scoped Sentence Polishing ----------
+def _split_manuscript_into_sections(text: str) -> list[dict[str, Any]]:
+    """Split a manuscript into logical sections (LaTeX `\\section` or Markdown `## `) or ~450-word paragraph chunks
+    so English polishing ALWAYS proceeds section-by-section / sentence-by-sentence rather than rewriting the whole paper at once."""
+    src = (text or "").replace("\r\n", "\n").strip()
+    if not src:
+        return []
+    heading_re = re.compile(
+        r"(?m)^((?:\\(?:sub)?section\*?\{(?:[^{}]|\{[^{}]*\})*\}|#{1,3}\s+[^\n]+))$"
+    )
+    matches = list(heading_re.finditer(src))
+    raw_sections: list[dict[str, Any]] = []
+    if matches:
+        if matches[0].start() > 0:
+            lead = src[: matches[0].start()].strip()
+            if len(lead.split()) >= 12:
+                raw_sections.append({"title": "开篇 / Abstract", "text": lead})
+        for idx, m in enumerate(matches):
+            start = m.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(src)
+            chunk = src[start:end].strip()
+            raw_h = m.group(1).strip()
+            clean_h = re.sub(r"^\\(?:sub)?section\*?\{((?:[^{}]|\{[^{}]*\})*)\}$", r"\1", raw_h)
+            clean_h = re.sub(r"^#{1,3}\s+", "", clean_h).strip() or f"Section {idx + 1}"
+            if len(chunk.split()) >= 6:
+                raw_sections.append({"title": clean_h, "text": chunk})
+    else:
+        paras = [p.strip() for p in re.split(r"\n[ \t]*\n+", src) if p.strip()]
+        buf: list[str] = []
+        wc = 0
+        part = 1
+        for p in paras:
+            pw = len(p.split())
+            if buf and wc + pw > 480:
+                raw_sections.append({"title": f"片段 {part}", "text": "\n\n".join(buf)})
+                part += 1
+                buf = [p]
+                wc = pw
+            else:
+                buf.append(p)
+                wc += pw
+        if buf:
+            raw_sections.append({"title": f"片段 {part}" if part > 1 else "当前全文", "text": "\n\n".join(buf)})
+
+    # Sub-chunk any single huge section (> 750 words) along paragraph boundaries so every sentence gets careful review
+    final_sections: list[dict[str, Any]] = []
+    for sec in raw_sections:
+        if len(sec["text"].split()) <= 750:
+            final_sections.append(sec)
+            continue
+        paras = [p.strip() for p in re.split(r"\n[ \t]*\n+", sec["text"]) if p.strip()]
+        buf, wc, sub = [], 0, 1
+        for p in paras:
+            pw = len(p.split())
+            if buf and wc + pw > 520:
+                final_sections.append({"title": f"{sec['title']} (Part {sub})", "text": "\n\n".join(buf)})
+                sub += 1
+                buf = [p]
+                wc = pw
+            else:
+                buf.append(p)
+                wc += pw
+        if buf:
+            final_sections.append({"title": f"{sec['title']} (Part {sub})" if sub > 1 else sec["title"], "text": "\n\n".join(buf)})
+    return final_sections
+
+
 def _extract_edit_cards(markdown_text: str) -> list[dict[str, Any]]:
     m = re.search(r"```json_edits\s*([\s\S]*?)```", markdown_text)
     if m:
         try:
             items = json.loads(m.group(1))
             if isinstance(items, list):
-                return [
-                    {
+                out: list[dict[str, Any]] = []
+                for i, it in enumerate(items, 1):
+                    if not isinstance(it, dict):
+                        continue
+                    orig = str(it.get("original") or "").strip()
+                    rev = str(it.get("revised") or orig).strip()
+                    if not orig:
+                        continue
+                    action_flag = str(it.get("action") or "").strip().lower()
+                    is_keep = action_flag == "keep" or (rev == orig)
+                    out.append({
                         "id": f"edit-{i}",
-                        "original": str(it["original"]).strip(),
-                        "revised": str(it["revised"]).strip(),
-                        "tag": str(it.get("tag", "Style")),
-                        "reason": str(it.get("reason", "")),
-                        "status": "pending",
-                    }
-                    for i, it in enumerate(items, 1)
-                    if it.get("original") and it.get("revised") and it["original"] != it["revised"]
-                ]
+                        "location": str(it.get("location") or "").strip(),
+                        "original": orig,
+                        "revised": orig if is_keep else rev,
+                        "tag": str(it.get("tag") or ("原句地道" if is_keep else "表达")),
+                        "reason": str(it.get("reason") or ("该句表达自然地道，与上下文衔接顺畅，建议保留原句。" if is_keep else "")),
+                        "keep": is_keep,
+                        "status": "keep" if is_keep else "pending",
+                    })
+                return out
         except Exception:
             pass
     return []
@@ -630,6 +928,9 @@ async def stream_academic_agent(
     instruction: str = "",
     section: str = "introduction",
     venue: str = "CVPR / ICCV",
+    source_type: str = "auto",
+    section_index: int | None = None,
+    section_name: str | None = None,
     provider_id: str | None = None,
     model: str | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
@@ -649,12 +950,48 @@ async def stream_academic_agent(
     style_strength = str(prefs.get("style_strength") or "balanced")  # natural | balanced | venue_strict
     first_mention_en = bool(prefs.get("first_mention_en", True))
 
+    # 0. Guard against one-shot whole-paper English polishing: scope strictly to ONE section/chunk at a time
+    work_text = text
+    polish_scope_info: dict[str, Any] | None = None
+    if mode == "polish":
+        sections_list = _split_manuscript_into_sections(text)
+        total_words = len((text or "").split())
+        if len(sections_list) >= 2 and (total_words > 550 or section_index is not None or (section_name and section_name.strip())):
+            chosen_idx = 0
+            if section_index is not None and 0 <= section_index < len(sections_list):
+                chosen_idx = section_index
+            elif section_name and section_name.strip():
+                q_low = section_name.strip().lower()
+                for si, sc in enumerate(sections_list):
+                    if q_low in sc["title"].lower():
+                        chosen_idx = si
+                        break
+            work_text = sections_list[chosen_idx]["text"]
+            polish_scope_info = {
+                "current_section": sections_list[chosen_idx]["title"],
+                "section_index": chosen_idx,
+                "total_sections": len(sections_list),
+                "sections": [s["title"] for s in sections_list],
+            }
+            yield {
+                "type": "polish_scope",
+                **polish_scope_info,
+            }
+            yield {
+                "type": "tool_result",
+                "tool": "section_scope",
+                "summary": (
+                    f"为避免一次性改完导致前后文不通，本次聚焦第 {chosen_idx + 1}/{len(sections_list)} 节"
+                    f"「{sections_list[chosen_idx]['title']}」逐句给出修改建议（审阅后再继续下一节）"
+                ),
+            }
+
     # 1. Strict Language Isolation & Similarity Gating: NEVER inject English vector exemplars into `en2zh`!
     exemplar_block = ""
     if mode != "en2zh" and style_strength != "natural":
         k_top = 3 if style_strength == "balanced" else 5
         yield {"type": "tool_start", "tool": "retrieve.py", "label": f"正在按阈值门控检索 {venue} 同章节母语例句..."}
-        corpus_res = retrieve_native_examples(" ".join(text.split()[:80]), section=section if section != "all" else None, group="native", k=k_top)
+        corpus_res = retrieve_native_examples(" ".join(work_text.split()[:80]), section=section if section != "all" else None, group="native", k=k_top)
         gated = [r for r in corpus_res["results"] if float(r.get("score", 0)) >= 0.18][:k_top]
         exemplar_block = "\n".join(
             f"- [{r['venue']} {r['year']} | {r['section']}] {r['text']}" for r in gated
@@ -667,8 +1004,8 @@ async def stream_academic_agent(
 
     # 2. Multimodal DL Glossary Lock + Skill Rules
     yield {"type": "tool_start", "tool": "glossary.py", "label": "锁定多模态深度学习术语表与学科写作规范..."}
-    gloss = extract_glossary(text)
-    locked_terms = match_glossary_in_text(text)
+    gloss = extract_glossary(work_text)
+    locked_terms = match_glossary_in_text(work_text)
     skill_rules = load_skill_context(mode, section=section if section != "all" else "introduction")
     yield {
         "type": "tool_result",
@@ -682,10 +1019,28 @@ async def stream_academic_agent(
     )
     custom_style = get_active_custom_style_guidance()
 
+    eff_src = source_type
+    if eff_src == "auto":
+        eff_src = "latex" if re.search(r"\\(?:section|subsection|begin\{|cite\{|textbf\{)", text or "") else "docx"
+    if eff_src in ("latex", "tex", "latex_dir"):
+        format_lock = (
+            "STRICT FORMAT LOCK (LaTeX source): Preserve ALL LaTeX commands, environments, comments (`% ...`), "
+            "`\\section{}`, `\\textbf{}`, `\\emph{}`, `\\cite{}`, `\\ref{}`, `\\label{}`, and math delimiters verbatim. "
+            "NEVER introduce Markdown syntax (`## `, `**bold**`, `*italic*`), and NEVER merge/split paragraph blank lines unless explicitly requested.\n"
+        )
+    else:
+        format_lock = (
+            "STRICT FORMAT LOCK (Word/Markdown document): Preserve ALL heading prefixes (`## `, `### `), inline bold/italic (`**...**`, `*...*`), "
+            "image placeholders (`![Figure](...)`), Markdown table pipes (`| ... |`), and `$...$` / `$$...$$` math verbatim. "
+            "NEVER introduce raw LaTeX text commands (`\\section{}`, `\\textbf{}`, `\\emph{}`, `\\begin{equation}`), "
+            "and NEVER merge or split paragraph boundaries (`\\n\\n`) inside an edit card so original Word formatting stays 100% identical on export.\n"
+        )
+
     system_prompt = (
         f"You are PaperHarness, an elite multimodal deep learning co-author targeting {venue}.\n"
         "Invariants: NEVER change numbers, metrics, datasets, model names, \\cite{}, \\ref{}, or math formulas; NEVER fabricate claims/refs.\n"
-        "Fluency rule: Prioritize natural paragraph flow and logical cohesion over rigid sentence-by-sentence copying.\n"
+        + format_lock
+        + "Fluency rule: Prioritize natural paragraph flow and logical cohesion over rigid sentence-by-sentence copying.\n"
         "For Chinese output, enforce full-width Chinese punctuation with zero redundant spaces.\n"
         + ("For Chinese translation, bracket the original English term on its first appearance when helpful (e.g., 交叉注意力（cross-attention）).\n" if first_mention_en and mode == "en2zh" else "")
         + (f"\nLocked Domain Glossary (MUST honor exact preferred translations):\n{locked_term_block}\n" if locked_term_block else "")
@@ -694,7 +1049,14 @@ async def stream_academic_agent(
     )
 
     directives = {
-        "polish": 'Read the manuscript thoroughly first. Give a concise Chinese editorial diagnosis grounded in the actual text, then output a ```json_edits``` JSON array: [{"original":"<exact verbatim substring>","revised":"<polished sentence>","tag":"表达|逻辑|防过度声称|简洁|语法|术语","reason":"<中文具体理由>"}].',
+        "polish": (
+            "SENTENCE-BY-SENTENCE COHESIVE POLISH (STRICT RULES):\n"
+            "1. First read the ENTIRE provided section/paragraphs to understand discourse flow, tense, and topic-comment transitions so consecutive sentences read smoothly together (NEVER cause choppy or incoherent prose).\n"
+            "2. NEVER rewrite the whole article or an entire multi-sentence paragraph in one block. Inspect EVERY prose sentence in order, one sentence per item.\n"
+            "3. First give a brief Chinese paragraph-level flow summary (3–5 bullets), then output a single ```json_edits``` JSON array covering EVERY prose sentence in order:\n"
+            '   [{"location":"P1·S1","action":"suggest|keep","original":"<exact single verbatim sentence from source>","revised":"<context-coherent polished sentence, or identical to original when action=keep>","tag":"表达|逻辑衔接|语法|简洁|防过度声称|术语|原句地道","reason":"<中文说明：指出原句问题、改动依据以及与前后句的衔接逻辑；若原句已自然地道，设 action=keep 并说明建议保留>"}]\n'
+            "4. Hard constraints: Each `original` MUST be ONE single verbatim sentence (only split a >45-word run-on sentence if truly necessary); NEVER merge multiple sentences into one card; preserve exact math/citations/markup; if a sentence is already native and flows well, set `action`:`keep` rather than forcing awkward changes."
+        ),
         "zh2en": 'Translate the Chinese draft into native top-venue English by rebuilding sentence syntax naturally (zero translationese). Output polished English + ```json_edits``` mapping source paragraphs to English.',
         "en2zh": "Translate the English paper into natural, publication-grade Chinese without translationese, preserving all LaTeX math, citations, and locked domain terms.",
         "mimic": "Align rhetoric, transitions, and LaTeX conventions to the target venue style without copying content. Output a 6-dimension blueprint + ```json_edits```.",
@@ -725,6 +1087,7 @@ async def stream_academic_agent(
             "You are a senior native academic editor specializing in de-translationese smoothing.\n"
             "Rewrite the draft below so it reads effortlessly like a native top-venue paper while keeping 100% factual accuracy, "
             "all LaTeX equations/citations/numbers, and every locked glossary term intact.\n"
+            + format_lock
             + ("Break up stacked Chinese '的/进行/被' clauses, ensure smooth topic continuity across adjacent sentences, and use crisp full-width Chinese punctuation.\n" if mode == "en2zh" else "Rebuild stiff Chinese-ordered English clauses into crisp, active academic English and include a ```json_edits``` block mapping source paragraphs to final English.\n")
             + (f"Locked Glossary (DO NOT alter these translations):\n{locked_term_block}\n" if locked_term_block else "")
         )
@@ -757,8 +1120,13 @@ async def stream_academic_agent(
     user_prompt = (
         f"Task: {directives.get(mode, directives['polish'])}\n"
         + (f"Author instruction: {instruction}\n" if instruction.strip() else "")
+        + (
+            f"Scoped Section ({polish_scope_info['section_index'] + 1}/{polish_scope_info['total_sections']}): {polish_scope_info['current_section']}\n"
+            if polish_scope_info
+            else ""
+        )
         + (f"\nStyle exemplars (verb/tone reference ONLY — never force awkward phrasing):\n{exemplar_block}\n" if exemplar_block else "")
-        + f"\nManuscript:\n\"\"\"\n{text}\n\"\"\""
+        + f"\nManuscript:\n\"\"\"\n{work_text}\n\"\"\""
     )
 
     yield {"type": "tool_start", "tool": prov["name"], "label": f"正在由 {prov['name']} ({chosen_model}) 通读论文并流式分析..."}

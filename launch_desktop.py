@@ -16,8 +16,12 @@ from pathlib import Path
 
 IS_FROZEN = getattr(sys, "frozen", False)
 ROOT = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+# Incremental hot-patch priority: load `local_data/app_patch/` BEFORE bundled code so 1.5MB updates work even in frozen .exe!
+_PATCH_ROOT = ROOT / "local_data" / "app_patch"
+if (_PATCH_ROOT / "backend").exists():
+    sys.path.insert(0, str(_PATCH_ROOT))
 if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+    sys.path.append(str(ROOT))
 
 _mpl_dir = ROOT / "local_data" / "mpl_cache"
 _mpl_dir.mkdir(parents=True, exist_ok=True)
@@ -112,7 +116,7 @@ class DesktopWindowBridge:
         return {"ok": True, "path": str(folder), "name": folder.name}
 
     def pick_import_file(self) -> dict:
-        """Show native Windows Open-File dialog for manuscripts and return exact full path + bytes."""
+        """Show native Windows Open-File dialog (supports multi-select!) and return exact paths + bytes."""
         import base64
         import webview
 
@@ -120,17 +124,24 @@ class DesktopWindowBridge:
             return {"ok": False, "error": "window_not_ready"}
         open_mode = getattr(getattr(webview, "FileDialog", None), "OPEN", getattr(webview, "OPEN_DIALOG", 10))
         ft = ("论文文档 (*.docx;*.tex;*.pdf;*.md;*.txt)", "所有文件 (*.*)")
-        res = self._window.create_file_dialog(open_mode, directory=self._last_dir, allow_multiple=False, file_types=ft)
+        res = self._window.create_file_dialog(open_mode, directory=self._last_dir, allow_multiple=True, file_types=ft)
         if not res:
             return {"ok": False, "cancelled": True}
-        src = Path(res[0] if isinstance(res, (list, tuple)) else str(res))
-        self._last_dir = str(src.parent)
-        return {
-            "ok": True,
-            "path": str(src),
-            "filename": src.name,
-            "b64": base64.b64encode(src.read_bytes()).decode("ascii"),
-        }
+        paths = list(res) if isinstance(res, (list, tuple)) else [str(res)]
+        files_out = []
+        for raw_p in paths:
+            src = Path(raw_p)
+            if src.is_file():
+                self._last_dir = str(src.parent)
+                files_out.append({
+                    "path": str(src),
+                    "filename": src.name,
+                    "b64": base64.b64encode(src.read_bytes()).decode("ascii"),
+                })
+        if not files_out:
+            return {"ok": False, "cancelled": True}
+        first = files_out[0]
+        return {"ok": True, **first, "files": files_out}
 
     def open_file_location(self, path: str) -> dict:
         """Reveal file or folder in Windows File Explorer."""

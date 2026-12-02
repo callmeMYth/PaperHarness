@@ -4,10 +4,12 @@ Zero login required. Runs cleanly on 127.0.0.1:8765 for both Web & Windows Deskt
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +19,7 @@ from pydantic import BaseModel
 
 from backend.config import (
     BUNDLE_DIR,
+    DATA_DIR,
     PROJECT_ROOT,
     get_skill_dir,
     load_settings,
@@ -65,14 +68,20 @@ from backend.services.diagram_studio import (
     stream_concurrent_diagram_agents,
 )
 from backend.services.doc_io import (
+    DOC_ASSETS_DIR,
     SAMPLE_PAPER,
     export_docx_bytes,
+    export_latex_bytes,
     export_latex_string,
+    get_pdf_reader_info,
     import_arxiv_paper,
     import_docx_bytes,
     import_pdf_bytes,
     import_tex_bytes,
     parse_outline,
+    read_doc_asset_bytes,
+    render_pdf_page_png,
+    resolve_doc_asset_path,
 )
 from backend.services.figure_patcher import (
     inspect_pdf_figure,
@@ -84,12 +93,37 @@ from backend.services.formula_studio import (
     analyze_formulas_and_placements,
     rebuild_manuscript_from_blocks,
 )
+from backend.services.framework_agents import (
+    analyze_paper_for_draft,
+    auto_fix_draft_typos,
+    edit_ai_draft_image,
+    render_ai_draft_image,
+    stream_framework_agents,
+    verify_ai_draft_with_vlm,
+)
+from backend.services.framework_render import (
+    FRAMEWORK_TEMPLATES,
+    FRAMEWORK_THEMES,
+    render_framework_svg,
+)
 from backend.services.llm_gateway import (
     fetch_provider_models,
     generate_ai_image_b64,
+    list_configured_image_models,
     stream_academic_agent,
 )
 from backend.services.omni_agent import stream_omni_chat
+from backend.services.state_and_memory import (
+    add_user_memory,
+    delete_paper_memory,
+    delete_user_memory,
+    load_app_state,
+    load_memories,
+    save_app_state,
+    set_memory_auto_extract,
+    update_user_memory,
+    upsert_paper_memory,
+)
 from backend.services.terminology_and_search import (
     delete_glossary_term,
     load_glossary,
@@ -99,6 +133,7 @@ from backend.services.terminology_and_search import (
 )
 from backend.services.tex_workspace import (
     export_submission_zip_bytes,
+    get_full_paper_preview,
     import_workspace_uploaded_files,
     import_workspace_zip_bytes,
     load_workspace_figure_for_patcher,
@@ -106,7 +141,15 @@ from backend.services.tex_workspace import (
     read_workspace_text_file,
     save_workspace_text_file,
     scan_latex_workspace,
+    set_active_workspace_root,
     workspace_figure_to_data_url,
+)
+from backend.services.updater import (
+    apply_hot_patch,
+    check_github_update,
+    get_version_info,
+    rollback_hot_patch,
+    trigger_self_restart,
 )
 
 app = FastAPI(title="PaperHarness API", version="0.1.0")
@@ -180,8 +223,11 @@ def get_sample_workspace() -> dict[str, Any]:
         "paper": {**SAMPLE_PAPER, "outline": parse_outline(SAMPLE_PAPER["content"], "latex")},
         "datasets": SAMPLE_DATASETS,
         "diagram_templates": DIAGRAM_TEMPLATES,
+        "framework_templates": FRAMEWORK_TEMPLATES,
         "diagram_themes": list(VENUE_DIAGRAM_THEMES.keys()),
         "diagram_theme_defs": VENUE_DIAGRAM_THEMES,
+        "framework_themes": list(FRAMEWORK_THEMES.keys()),
+        "image_models": list_configured_image_models(),
         "chart_palettes": PALETTES,
         "venue_presets": VENUE_PRESETS,
     }
@@ -349,6 +395,20 @@ def api_outline(req: TextReq) -> dict[str, Any]:
     return {"outline": parse_outline(req.text)}
 
 
+def _safe_export_stem(source_filename: str | None, title: str | None, fallback: str = "manuscript") -> str:
+    raw = Path(source_filename).stem if (source_filename and source_filename.strip()) else (title or "")
+    cleaned = re.sub(r'[<>:"/\\|?*\r\n\t]+', "_", raw).strip(" .")
+    return cleaned[:64] or fallback
+
+
+def _content_disposition(filename: str) -> str:
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("._") or "export"
+    if "." not in ascii_fallback and "." in filename:
+        ascii_fallback += "." + filename.rsplit(".", 1)[-1]
+    utf8_enc = quote(filename, safe="")
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_enc}'
+
+
 @app.post("/api/manuscript/import-file")
 async def api_import_file(file: UploadFile = File(...)) -> dict[str, Any]:
     data = await file.read()
@@ -361,11 +421,21 @@ async def api_import_file(file: UploadFile = File(...)) -> dict[str, Any]:
             return import_tex_bytes(name, data)
         if ext == ".pdf":
             return import_pdf_bytes(name, data)
+        had_bom = data.startswith(b"\xef\xbb\xbf")
         txt = data.decode("utf-8-sig", errors="replace")
+        newline = "\r\n" if "\r\n" in txt else "\n"
+        doc_id = f"txt-{hashlib.sha1(data).hexdigest()[:10]}"
+        asset_dir = DOC_ASSETS_DIR / doc_id
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        (asset_dir / "source_meta.json").write_text(
+            json.dumps({"filename": name, "newline": newline, "had_bom": had_bom}, ensure_ascii=False),
+            encoding="utf-8",
+        )
         return {
             "title": Path(name).stem,
             "source_type": "markdown",
             "filename": name,
+            "doc_id": doc_id,
             "content": txt,
             "outline": parse_outline(txt, "markdown"),
         }
@@ -424,9 +494,9 @@ async def api_workspace_import_files(
 
 
 @app.get("/api/workspace/read-file")
-def api_workspace_read_file(rel: str, expand_inputs: bool = False) -> dict[str, Any]:
+def api_workspace_read_file(rel: str, expand_inputs: bool = False, root_dir: str | None = None) -> dict[str, Any]:
     try:
-        return read_workspace_text_file(rel, expand_inputs=expand_inputs)
+        return read_workspace_text_file(rel, expand_inputs=expand_inputs, root_dir=root_dir)
     except Exception as e:
         raise HTTPException(400, str(e))
 
@@ -435,21 +505,77 @@ class SaveWorkspaceFileReq(BaseModel):
     rel: str
     content: str
     preamble: str = ""
+    postamble: str = ""
+    root_dir: str | None = None
 
 
 @app.post("/api/workspace/save-file")
 def api_workspace_save_file(req: SaveWorkspaceFileReq) -> dict[str, Any]:
     try:
-        return save_workspace_text_file(req.rel, req.content, preamble=req.preamble)
+        return save_workspace_text_file(
+            req.rel,
+            req.content,
+            preamble=req.preamble,
+            postamble=req.postamble,
+            root_dir=req.root_dir,
+        )
     except Exception as e:
         raise HTTPException(400, str(e))
 
 
 @app.get("/api/workspace/asset")
-def api_workspace_asset(ref: str) -> Response:
+def api_workspace_asset(ref: str, root: str | None = None) -> Response:
     try:
-        raw, mime = read_workspace_asset_preview(ref)
-        return Response(content=raw, media_type=mime)
+        raw, mime = read_workspace_asset_preview(ref, root_dir=root)
+        return Response(content=raw, media_type=mime, headers={"Cache-Control": "public, max-age=120"})
+    except Exception as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/doc-assets/{doc_id}/{subpath:path}")
+def api_doc_asset(doc_id: str, subpath: str) -> Response:
+    try:
+        raw, mime = read_doc_asset_bytes(doc_id, subpath)
+        return Response(content=raw, media_type=mime, headers={"Cache-Control": "public, max-age=600"})
+    except Exception as e:
+        raise HTTPException(404, str(e))
+
+
+def _resolve_pdf_target(doc_id: str | None = None, workspace_root: str | None = None, rel: str | None = None) -> Path:
+    if doc_id:
+        return resolve_doc_asset_path(doc_id, "source.pdf")
+    if workspace_root and rel:
+        base = Path(workspace_root).resolve()
+        target = (base / rel.lstrip("/\\")).resolve()
+        if base != target and base not in target.parents:
+            raise ValueError("路径越界")
+        if not target.exists():
+            raise FileNotFoundError(f"PDF 文件不存在：{rel}")
+        return target
+    raise FileNotFoundError("未提供有效的 PDF 文档标识")
+
+
+@app.get("/api/pdf-reader/info")
+def api_pdf_reader_info(doc_id: str | None = None, workspace_root: str | None = None, rel: str | None = None) -> dict[str, Any]:
+    try:
+        pdf_path = _resolve_pdf_target(doc_id=doc_id, workspace_root=workspace_root, rel=rel)
+        return get_pdf_reader_info(pdf_path)
+    except Exception as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/pdf-reader/page")
+def api_pdf_reader_page(
+    page: int = 1,
+    dpi: int = 170,
+    doc_id: str | None = None,
+    workspace_root: str | None = None,
+    rel: str | None = None,
+) -> Response:
+    try:
+        pdf_path = _resolve_pdf_target(doc_id=doc_id, workspace_root=workspace_root, rel=rel)
+        raw = render_pdf_page_png(pdf_path, page_num=page, dpi=dpi)
+        return Response(content=raw, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
     except Exception as e:
         raise HTTPException(404, str(e))
 
@@ -474,15 +600,138 @@ def api_workspace_figure_data_url(req: WorkspaceFigureReq) -> dict[str, Any]:
         raise HTTPException(400, str(e))
 
 
-@app.post("/api/workspace/export-submission-zip")
-def api_workspace_export_submission_zip() -> Response:
+class ActivateWorkspaceReq(BaseModel):
+    root_dir: str | None = None
+
+
+@app.post("/api/workspace/activate")
+def api_workspace_activate(req: ActivateWorkspaceReq) -> dict[str, Any]:
+    ok = set_active_workspace_root(req.root_dir)
+    return {"ok": ok, "root_dir": req.root_dir}
+
+
+@app.get("/api/workspace/full-preview")
+def api_workspace_full_preview(root_dir: str | None = None, main_tex: str | None = None) -> dict[str, Any]:
     try:
-        raw, fname, count = export_submission_zip_bytes()
+        return get_full_paper_preview(root_dir=root_dir, main_tex=main_tex)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+# ---------- Local Disk Persistence (Workspaces, Diagrams, Chats) & 3-Layer Memory ----------
+@app.get("/api/state")
+def api_load_state() -> dict[str, Any]:
+    return load_app_state()
+
+
+@app.post("/api/state")
+def api_save_state(payload: dict[str, Any]) -> dict[str, Any]:
+    return save_app_state(payload)
+
+
+@app.get("/api/memory")
+def api_get_memory() -> dict[str, Any]:
+    return load_memories()
+
+
+class MemoryAddReq(BaseModel):
+    content: str
+    category: str = "preference"
+
+
+@app.post("/api/memory")
+def api_add_memory(req: MemoryAddReq) -> dict[str, Any]:
+    return add_user_memory(req.content, category=req.category, source="manual")
+
+
+class MemoryUpdateReq(BaseModel):
+    content: str
+    category: str | None = None
+
+
+@app.patch("/api/memory/{mem_id}")
+def api_update_memory(mem_id: str, req: MemoryUpdateReq) -> dict[str, Any]:
+    return update_user_memory(mem_id, req.content, req.category)
+
+
+@app.delete("/api/memory/{mem_id}")
+def api_delete_memory(mem_id: str) -> dict[str, Any]:
+    return delete_user_memory(mem_id)
+
+
+class MemoryConfigReq(BaseModel):
+    auto_extract: bool = True
+
+
+@app.post("/api/memory/config")
+def api_memory_config(req: MemoryConfigReq) -> dict[str, Any]:
+    return set_memory_auto_extract(req.auto_extract)
+
+
+class PaperMemoryReq(BaseModel):
+    project_id: str
+    name: str
+    summary: str
+
+
+@app.post("/api/memory/paper")
+def api_upsert_paper_memory(req: PaperMemoryReq) -> dict[str, Any]:
+    return upsert_paper_memory(req.project_id, req.name, req.summary)
+
+
+@app.delete("/api/memory/paper/{project_id}")
+def api_delete_paper_memory(project_id: str) -> dict[str, Any]:
+    return delete_paper_memory(project_id)
+
+
+# ---------- GitHub Release Checker & 1.5MB Incremental Hot-Patch Updater ----------
+@app.get("/api/update/info")
+def api_update_info() -> dict[str, Any]:
+    return get_version_info()
+
+
+@app.get("/api/update/check")
+async def api_update_check() -> dict[str, Any]:
+    return await check_github_update()
+
+
+class ApplyPatchReq(BaseModel):
+    patch_url: str
+    version: str
+
+
+@app.post("/api/update/apply")
+async def api_update_apply(req: ApplyPatchReq) -> dict[str, Any]:
+    return await apply_hot_patch(req.patch_url, req.version)
+
+
+@app.post("/api/update/rollback")
+def api_update_rollback() -> dict[str, Any]:
+    return rollback_hot_patch()
+
+
+@app.post("/api/update/restart")
+def api_update_restart() -> dict[str, Any]:
+    return trigger_self_restart()
+
+
+class ExportZipReq(BaseModel):
+    root_dir: str | None = None
+    override_files: dict[str, dict[str, str]] | None = None
+
+
+@app.post("/api/workspace/export-submission-zip")
+def api_workspace_export_submission_zip(req: ExportZipReq | None = None) -> Response:
+    try:
+        raw, fname, count = export_submission_zip_bytes(
+            root_dir=req.root_dir if req else None,
+            override_files=req.override_files if req else None,
+        )
         return Response(
             content=raw,
             media_type="application/zip",
             headers={
-                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Content-Disposition": _content_disposition(fname),
                 "X-File-Count": str(count),
             },
         )
@@ -543,6 +792,8 @@ class ExportDocxReq(BaseModel):
     original_text: str | None = None
     track_changes: bool = True
     author: str = "PaperHarness Co-Author"
+    doc_id: str | None = None
+    source_filename: str | None = None
 
 
 @app.post("/api/manuscript/export-docx")
@@ -553,13 +804,14 @@ def api_export_docx(req: ExportDocxReq) -> Response:
         original_text=req.original_text,
         track_changes=req.track_changes,
         author=req.author,
+        doc_id=req.doc_id,
     )
-    fname = re.sub(r"[^A-Za-z0-9_-]+", "_", req.title)[:42] or "manuscript"
-    suffix = "_tracked" if req.track_changes else "_clean"
+    stem = _safe_export_stem(req.source_filename, req.title, "manuscript")
+    suffix = "_tracked" if req.track_changes else ""
     return Response(
         content=raw,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": f'attachment; filename="{fname}{suffix}.docx"'},
+        headers={"Content-Disposition": _content_disposition(f"{stem}{suffix}.docx")},
     )
 
 
@@ -567,16 +819,63 @@ class ExportLatexReq(BaseModel):
     title: str
     content: str
     preamble: str = ""
+    postamble: str = ""
+    source_type: str = ""
+    doc_id: str | None = None
+    source_filename: str | None = None
 
 
 @app.post("/api/manuscript/export-latex")
 def api_export_latex(req: ExportLatexReq) -> Response:
-    tex = export_latex_string(req.title, req.content, req.preamble)
-    fname = re.sub(r"[^A-Za-z0-9_-]+", "_", req.title)[:42] or "manuscript"
+    raw = export_latex_bytes(
+        title=req.title,
+        content=req.content,
+        preamble=req.preamble,
+        postamble=req.postamble,
+        source_type=req.source_type,
+        doc_id=req.doc_id,
+    )
+    stem = _safe_export_stem(req.source_filename, req.title, "manuscript")
     return Response(
-        content=tex.encode("utf-8"),
+        content=raw,
         media_type="application/x-tex",
-        headers={"Content-Disposition": f'attachment; filename="{fname}.tex"'},
+        headers={"Content-Disposition": _content_disposition(f"{stem}.tex")},
+    )
+
+
+class ExportTextReq(BaseModel):
+    title: str
+    content: str
+    doc_id: str | None = None
+    source_filename: str | None = None
+
+
+@app.post("/api/manuscript/export-text")
+def api_export_text(req: ExportTextReq) -> Response:
+    newline = "\n"
+    had_bom = False
+    ext = Path(req.source_filename).suffix.lower() if req.source_filename else ".md"
+    if ext not in (".md", ".markdown", ".txt"):
+        ext = ".md"
+    if req.doc_id:
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "", req.doc_id)
+        meta_path = DOC_ASSETS_DIR / safe_id / "source_meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                newline = "\r\n" if meta.get("newline") == "\r\n" else "\n"
+                had_bom = bool(meta.get("had_bom", False))
+            except Exception:
+                pass
+    txt_norm = (req.content or "").replace("\r\n", "\n")
+    if newline == "\r\n":
+        txt_norm = txt_norm.replace("\n", "\r\n")
+    raw = txt_norm.encode("utf-8-sig" if had_bom else "utf-8")
+    stem = _safe_export_stem(req.source_filename, req.title, "manuscript")
+    return Response(
+        content=raw,
+        media_type="text/markdown; charset=utf-8" if ext != ".txt" else "text/plain; charset=utf-8",
+        headers={"Content-Disposition": _content_disposition(f"{stem}{ext}")},
     )
 
 
@@ -587,6 +886,9 @@ class AgentRunReq(BaseModel):
     instruction: str = ""
     section: str = "introduction"
     venue: str = "CVPR / ICCV"
+    source_type: str = "auto"
+    section_index: int | None = None
+    section_name: str | None = None
     provider_id: str | None = None
     model: str | None = None
 
@@ -600,6 +902,9 @@ async def api_agent_stream(req: AgentRunReq) -> StreamingResponse:
             instruction=req.instruction,
             section=req.section,
             venue=req.venue,
+            source_type=req.source_type,
+            section_index=req.section_index,
+            section_name=req.section_name,
             provider_id=req.provider_id,
             model=req.model,
         ):
@@ -635,11 +940,12 @@ def api_formula_analyze(req: TextReq) -> dict[str, Any]:
 class FormulaRebuildReq(BaseModel):
     blocks: list[dict[str, Any]]
     sync_refs: bool = True
+    source_type: str = "auto"
 
 
 @app.post("/api/formula/rebuild")
 def api_formula_rebuild(req: FormulaRebuildReq) -> dict[str, Any]:
-    return rebuild_manuscript_from_blocks(req.blocks, sync_refs=req.sync_refs)
+    return rebuild_manuscript_from_blocks(req.blocks, sync_refs=req.sync_refs, source_type=req.source_type)
 
 
 # ---------- Data-to-Figure & Publication Table Studio ----------
@@ -807,15 +1113,176 @@ async def api_diagram_generate_stream(req: DiagramFromTextReq) -> StreamingRespo
 
 class DiagramAssetReq(BaseModel):
     prompt: str
+    provider_id: str | None = None
+    model: str | None = None
+    size: str = "1024x1024"
+
+
+@app.get("/api/diagrams/image-models")
+def api_diagram_image_models() -> dict[str, Any]:
+    return {"models": list_configured_image_models()}
 
 
 @app.post("/api/diagrams/ai-asset")
 async def api_diagram_ai_asset(req: DiagramAssetReq) -> dict[str, Any]:
     styled_prompt = (
-        f"Minimalist clean scientific illustration icon for a top CVPR/Nature research diagram, "
-        f"white background, flat vector geometric style, no text, crisp lines: {req.prompt}"
+        f"Minimalist clean scientific illustration for a top CVPR/Nature research diagram, "
+        f"pure white background, crisp vector-like 3D schematic, zero text labels: {req.prompt}"
     )
-    return await generate_ai_image_b64(styled_prompt)
+    return await generate_ai_image_b64(
+        styled_prompt,
+        size=req.size,
+        provider_id=req.provider_id,
+        model_override=req.model,
+    )
+
+
+@app.post("/api/diagrams/framework/render")
+def api_diagram_framework_render(req: DiagramRenderReq) -> dict[str, Any]:
+    svg_str, resolved_bp = render_framework_svg(req.blueprint)
+    return {"svg": svg_str, "blueprint": resolved_bp}
+
+
+class FrameworkGenerateReq(BaseModel):
+    method_text: str
+    venue_theme: str = "SCI Pastel Mosaic"
+    layout_preset: str = "auto"
+    aspect: str = "4:3"
+    custom_colors: dict[str, str] | None = None
+    show_title_banner: bool = False
+    show_footer_legend: bool = False
+    generate_cell_illustrations: bool = False
+    image_provider_id: str | None = None
+    image_model: str | None = None
+    workspace_figures: list[str] | None = None
+    draft_context: str = ""
+
+
+@app.post("/api/diagrams/framework/generate-stream")
+async def api_diagram_framework_generate_stream(req: FrameworkGenerateReq) -> StreamingResponse:
+    async def event_gen():
+        async for evt in stream_framework_agents(
+            method_text=req.method_text,
+            venue_theme=req.venue_theme,
+            layout_preset=req.layout_preset,
+            aspect=req.aspect,
+            custom_colors=req.custom_colors,
+            show_title_banner=req.show_title_banner,
+            show_footer_legend=req.show_footer_legend,
+            generate_cell_illustrations=req.generate_cell_illustrations,
+            image_provider_id=req.image_provider_id,
+            image_model=req.image_model,
+            workspace_figures=req.workspace_figures,
+            draft_context=req.draft_context,
+        ):
+            yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+class DraftAnalyzeReq(BaseModel):
+    method_text: str
+    aspect: str = "16:9"
+    include_title_banner: bool = False
+    include_footer: bool = False
+    venue_theme: str = "SCI Pastel Mosaic"
+    density: str = "paper_clean"
+    custom_instruction: str = ""
+    workspace_figures: list[str] | None = None
+
+
+@app.post("/api/diagrams/draft/analyze")
+async def api_diagram_draft_analyze(req: DraftAnalyzeReq) -> dict[str, Any]:
+    return await analyze_paper_for_draft(
+        method_text=req.method_text,
+        aspect=req.aspect,
+        include_title_banner=req.include_title_banner,
+        include_footer=req.include_footer,
+        venue_theme=req.venue_theme,
+        density=req.density,
+        custom_instruction=req.custom_instruction,
+        workspace_figures=req.workspace_figures,
+    )
+
+
+class DraftRenderReq(BaseModel):
+    prompt: str
+    provider_id: str | None = None
+    model: str | None = None
+    aspect: str = "16:9"
+    use_builtin_style_ref: bool = False
+    reference_image_b64: str | None = None
+
+
+@app.post("/api/diagrams/draft/render")
+async def api_diagram_draft_render(req: DraftRenderReq) -> dict[str, Any]:
+    return await render_ai_draft_image(
+        prompt=req.prompt,
+        provider_id=req.provider_id,
+        model=req.model,
+        aspect=req.aspect,
+        use_builtin_style_ref=req.use_builtin_style_ref,
+        reference_image_b64=req.reference_image_b64,
+    )
+
+
+class DraftEditReq(BaseModel):
+    image_b64: str
+    edit_instruction: str
+    provider_id: str | None = None
+    model: str | None = None
+    aspect: str = "16:9"
+
+
+@app.post("/api/diagrams/draft/edit")
+async def api_diagram_draft_edit(req: DraftEditReq) -> dict[str, Any]:
+    return await edit_ai_draft_image(
+        image_b64=req.image_b64,
+        edit_instruction=req.edit_instruction,
+        provider_id=req.provider_id,
+        model=req.model,
+        aspect=req.aspect,
+    )
+
+
+class DraftAutoFixReq(BaseModel):
+    image_b64: str
+    part_a: str = ""
+    part_b: str = ""
+    provider_id: str | None = None
+    model: str | None = None
+    aspect: str = "16:9"
+
+
+@app.post("/api/diagrams/draft/auto-fix")
+async def api_diagram_draft_auto_fix(req: DraftAutoFixReq) -> dict[str, Any]:
+    return await auto_fix_draft_typos(
+        image_b64=req.image_b64,
+        part_a=req.part_a,
+        part_b=req.part_b,
+        provider_id=req.provider_id,
+        model=req.model,
+        aspect=req.aspect,
+    )
+
+
+class DraftVerifyReq(BaseModel):
+    image_b64: str
+    region_count: int = 4
+    part_a: str = ""
+    part_b: str = ""
+    part_c_prompt: str = ""
+
+
+@app.post("/api/diagrams/draft/verify")
+async def api_diagram_draft_verify(req: DraftVerifyReq) -> dict[str, Any]:
+    return await verify_ai_draft_with_vlm(
+        image_b64=req.image_b64,
+        region_count=req.region_count,
+        part_a=req.part_a,
+        part_b=req.part_b,
+        part_c_prompt=req.part_c_prompt,
+    )
 
 
 # ---------- Safe Figure Text Patcher ----------
@@ -1062,10 +1529,14 @@ def api_export_training(req: ExportTrainingReq) -> Response:
     )
 
 
-# ---------- Static Frontend Hosting (Supports Source & Frozen PyInstaller `.exe`) ----------
-DIST_DIR = BUNDLE_DIR / "frontend" / "dist"
-if not DIST_DIR.exists():
-    DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
+# ---------- Static Frontend Hosting (Supports Hot-Patch, Source & Frozen PyInstaller `.exe`) ----------
+_PATCH_DIST = DATA_DIR / "app_patch" / "frontend" / "dist"
+if (_PATCH_DIST / "index.html").exists():
+    DIST_DIR = _PATCH_DIST
+else:
+    DIST_DIR = BUNDLE_DIR / "frontend" / "dist"
+    if not DIST_DIR.exists():
+        DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 if (DIST_DIR / "assets").exists():
     app.mount("/assets", StaticFiles(directory=str(DIST_DIR / "assets")), name="assets")
 
