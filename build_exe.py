@@ -17,6 +17,45 @@ RELEASE_DIR = ROOT / "release"
 BUILD_WORK = ROOT / "build_pyi"
 
 
+def _slim_portable_bundle(app_out: Path) -> None:
+    """Prune redundant binary variants, test suites, sample data, and legacy font duplicates from `_internal/`."""
+    internal = app_out / "_internal"
+    if not internal.exists():
+        return
+    removed_bytes = 0
+    # 1. Prune heavy Conda Intel MKL exotic ISA/threading variants (keeps core/def/avx2/sequential for numpy)
+    mkl_prune_prefixes = (
+        "mkl_avx512", "mkl_mc.", "mkl_mc3.", "mkl_pgi_thread", "mkl_tbb_thread",
+        "mkl_vml_avx512", "mkl_vml_mc.", "mkl_vml_mc3.", "mkl_vml_cmpt",
+        "mkl_ao_worker", "mkl_blacs", "mkl_scalapack", "mkl_cdft", "mkl_sycl",
+    )
+    for f in list(internal.rglob("*.dll")):
+        low = f.name.lower()
+        if any(low.startswith(pref) for pref in mkl_prune_prefixes):
+            try:
+                removed_bytes += f.stat().st_size
+                f.unlink()
+            except Exception:
+                pass
+    # 2. Prune matplotlib sample_data, tests, and redundant legacy KaTeX .ttf/.woff (WebView2 natively uses .woff2)
+    for rel_dir in ("matplotlib/mpl-data/sample_data", "matplotlib/tests", "numpy/tests", "PIL/tests"):
+        d = internal / rel_dir
+        if d.exists():
+            removed_bytes += sum(x.stat().st_size for x in d.rglob("*") if x.is_file())
+            shutil.rmtree(d, ignore_errors=True)
+    dist_assets = internal / "frontend" / "dist" / "assets"
+    if dist_assets.exists():
+        for f in list(dist_assets.glob("KaTeX_*")):
+            if f.suffix.lower() in (".ttf", ".woff"):
+                try:
+                    removed_bytes += f.stat().st_size
+                    f.unlink()
+                except Exception:
+                    pass
+    if removed_bytes > 0:
+        print(f"[Slim] Pruned {removed_bytes / (1024 * 1024):.1f} MB of redundant binaries/assets from portable bundle.")
+
+
 def main() -> None:
     assert (FRONTEND_DIST / "index.html").exists(), "Run `npm run build` in frontend/ first!"
     assert (SKILL_DIR / "SKILL.md").exists(), f"Missing skill dir: {SKILL_DIR}"
@@ -118,6 +157,42 @@ def main() -> None:
         "sklearn",
         "--exclude-module",
         "cv2",
+        "--exclude-module",
+        "numba",
+        "--exclude-module",
+        "bokeh",
+        "--exclude-module",
+        "sympy",
+        "--exclude-module",
+        "nltk",
+        "--exclude-module",
+        "spacy",
+        "--exclude-module",
+        "zmq",
+        "--exclude-module",
+        "sqlite3",
+        "--exclude-module",
+        "pydoc",
+        "--exclude-module",
+        "unittest",
+        "--exclude-module",
+        "lib2to3",
+        "--exclude-module",
+        "setuptools",
+        "--exclude-module",
+        "pkg_resources",
+        "--exclude-module",
+        "pip",
+        "--exclude-module",
+        "wheel",
+        "--exclude-module",
+        "Cython",
+        "--exclude-module",
+        "matplotlib.tests",
+        "--exclude-module",
+        "numpy.tests",
+        "--exclude-module",
+        "lxml.tests",
         # Bundled static SPA & 3,000-paper academic skill corpus
         "--add-data",
         f"{FRONTEND_DIST};frontend/dist",
@@ -130,6 +205,7 @@ def main() -> None:
     subprocess.run(cmd, check=True)
 
     app_out = RELEASE_DIR / "PaperHarness"
+    _slim_portable_bundle(app_out)
     # Drop a crisp usage note right next to PaperHarness.exe
     (app_out / "使用说明.txt").write_text(
         "PaperHarness · 学术论文写作与科研绘图工作台（免安装便携版）\n"

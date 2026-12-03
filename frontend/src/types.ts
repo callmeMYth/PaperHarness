@@ -13,6 +13,25 @@ export interface TexWorkspaceInfo {
   data_files: Array<{ rel: string; name: string; size_kb: number }>;
 }
 
+export interface PdfVisualPatch {
+  id: string;
+  block_id?: string | null;
+  page: number;
+  orig_bbox?: [number, number, number, number] | null;
+  bbox: [number, number, number, number];
+  text: string;
+  orig_text?: string;
+  font_family: 'serif' | 'sans' | 'mono' | 'cjk';
+  font_size: number;
+  line_height: number;
+  bold: boolean;
+  italic: boolean;
+  color: string;
+  bg_color: string;
+  align: 'left' | 'center' | 'right' | 'justify';
+  first_line_indent?: number;
+}
+
 export interface PaperProject {
   id: string;
   name: string;
@@ -30,6 +49,7 @@ export interface PaperProject {
   sourceDocId?: string;
   pdfDocId?: string;
   pdfPageCount?: number;
+  pdfPatches?: PdfVisualPatch[];
   texWorkspace?: TexWorkspaceInfo | null;
   updatedAt: number;
 }
@@ -91,6 +111,8 @@ export interface FormulaBlock {
   id: string;
   kind: 'heading' | 'paragraph' | 'equation';
   text?: string;
+  section?: string;
+  page?: number;
   display?: boolean;
   number?: number;
   label?: string;
@@ -101,15 +123,49 @@ export interface FormulaBlock {
   raw?: string;
 }
 
+export interface FormulaDiagnostic {
+  id: string;
+  kind: string;
+  severity: 'high' | 'medium' | 'low';
+  block_index: number;
+  section: string;
+  page?: number;
+  equation_number?: number | null;
+  title: string;
+  detail: string;
+  matched_latex?: string;
+}
+
 export interface FormulaRecommendation {
   id: string;
+  kind?: 'insert_equation' | 'optimize_equation' | 'inline_to_display' | 'display_to_inline' | 'symbol_unify' | 'where_clause' | string;
+  priority?: 'high' | 'medium';
+  block_index?: number;
   after_block_index: number;
-  recommended_mode: 'display' | 'inline';
-  trigger: string;
+  anchor_text?: string;
+  section?: string;
+  page?: number;
+  equation_number?: number | null;
+  recommended_mode?: 'display' | 'inline';
+  title?: string;
+  trigger?: string;
   rationale: string;
+  corpus_basis?: string;
   suggested_latex: string;
   suggested_label: string;
   suggested_where: string;
+  original_snippet?: string;
+  revised_snippet?: string;
+  can_replace?: boolean;
+  status?: 'pending' | 'accepted' | 'dismissed';
+}
+
+export interface CorpusFormulaExemplar {
+  venue: string;
+  year?: string | number;
+  section?: string;
+  pack_name?: string;
+  text: string;
 }
 
 export interface SavedDiagramItem {

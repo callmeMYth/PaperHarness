@@ -11,7 +11,7 @@ Sections: abstract, introduction, related_work, method, experiments, conclusion,
 Backends: vector search (sentence-transformers + BAAI/bge-small-en-v1.5, supports compact int8 or fp16)
 when available, otherwise a dependency-free BM25 fallback. Force with --backend bm25.
 """
-import argparse, json, math, os, re, sys
+import argparse, gzip, json, math, os, re, sys
 from collections import Counter
 from pathlib import Path
 
@@ -26,7 +26,12 @@ STOP = set("the a an of to in and or for on with by is are was were be been this
 
 
 def load_rows():
-    with (DATA / "examples.jsonl").open(encoding="utf-8") as fh:
+    raw_p = DATA / "examples.jsonl"
+    gz_p = DATA / "examples.jsonl.gz"
+    if raw_p.exists():
+        with raw_p.open(encoding="utf-8") as fh:
+            return [json.loads(l) for l in fh]
+    with gzip.open(gz_p, "rt", encoding="utf-8") as fh:
         return [json.loads(l) for l in fh]
 
 

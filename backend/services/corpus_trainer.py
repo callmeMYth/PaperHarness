@@ -130,8 +130,13 @@ def list_corpus_packs() -> dict[str, Any]:
     base_state = _load_base_pack_state()
     skill_dir = get_skill_dir()
 
-    if skill_dir and (skill_dir / "data" / "examples.jsonl").exists():
-        ex_path = skill_dir / "data" / "examples.jsonl"
+    if skill_dir:
+        ex_raw = skill_dir / "data" / "examples.jsonl"
+        ex_gz = skill_dir / "data" / "examples.jsonl.gz"
+        ex_path = ex_raw if ex_raw.exists() else (ex_gz if ex_gz.exists() else None)
+    else:
+        ex_path = None
+    if skill_dir and ex_path is not None:
         emb_path = skill_dir / "data" / "embeddings_i8.npz"
         # Fast cached size metadata
         sz_mb = round(ex_path.stat().st_size / (1024 * 1024), 1)

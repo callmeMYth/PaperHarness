@@ -4,6 +4,7 @@ native-corpus retrieval, reference rule loader, and CJK/EN typography cleaner.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
@@ -396,7 +397,8 @@ def _build_bm25_index_from_jsonl(jsonl_path: Path, pack_id: str, pack_name: str)
     if not jsonl_path.exists():
         return {"rows": [], "postings": {}, "idf": {}, "doc_lens": [], "avg_len": 1.0, "pack_id": pack_id, "pack_name": pack_name}
 
-    with jsonl_path.open(encoding="utf-8") as fh:
+    opener = gzip.open if jsonl_path.suffix == ".gz" else open
+    with opener(jsonl_path, "rt", encoding="utf-8") as fh:
         for line in fh:
             if not line.strip():
                 continue
@@ -433,7 +435,11 @@ def _load_base_corpus_index() -> dict[str, Any]:
     skill_dir = get_skill_dir()
     if not skill_dir:
         return _build_bm25_index_from_jsonl(Path("__none__"), "base-dl-3000", "Base 3k Corpus")
-    return _build_bm25_index_from_jsonl(skill_dir / "data" / "examples.jsonl", "base-dl-3000", "Base 3k Corpus")
+    data_dir = skill_dir / "data"
+    ex_gz = data_dir / "examples.jsonl.gz"
+    ex_raw = data_dir / "examples.jsonl"
+    target = ex_raw if ex_raw.exists() else ex_gz
+    return _build_bm25_index_from_jsonl(target, "base-dl-3000", "Base 3k Corpus")
 
 
 _CUSTOM_PACK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}

@@ -73,14 +73,19 @@ from backend.services.doc_io import (
     export_docx_bytes,
     export_latex_bytes,
     export_latex_string,
+    export_pdf_bytes,
+    get_pdf_page_blocks,
     get_pdf_reader_info,
+    get_word_reader_info,
     import_arxiv_paper,
     import_docx_bytes,
     import_pdf_bytes,
     import_tex_bytes,
     parse_outline,
     read_doc_asset_bytes,
+    render_patched_pdf_page_png,
     render_pdf_page_png,
+    render_word_preview_page_png,
     resolve_doc_asset_path,
 )
 from backend.services.figure_patcher import (
@@ -91,7 +96,9 @@ from backend.services.figure_patcher import (
 )
 from backend.services.formula_studio import (
     analyze_formulas_and_placements,
+    apply_formula_recommendation,
     rebuild_manuscript_from_blocks,
+    stream_corpus_formula_advisor,
 )
 from backend.services.framework_agents import (
     analyze_paper_for_draft,
@@ -111,6 +118,7 @@ from backend.services.llm_gateway import (
     generate_ai_image_b64,
     list_configured_image_models,
     stream_academic_agent,
+    stream_source_edit_agent,
 )
 from backend.services.omni_agent import stream_omni_chat
 from backend.services.state_and_memory import (
@@ -580,6 +588,90 @@ def api_pdf_reader_page(
         raise HTTPException(404, str(e))
 
 
+class PdfBlocksStateReq(BaseModel):
+    doc_id: str
+    page: int = 1
+    revised_text: str | None = None
+    pdf_patches: list[dict[str, Any]] | None = None
+
+
+@app.post("/api/pdf-reader/blocks")
+def api_pdf_reader_blocks(req: PdfBlocksStateReq) -> dict[str, Any]:
+    try:
+        pdf_path = _resolve_pdf_target(doc_id=req.doc_id)
+        return get_pdf_page_blocks(
+            pdf_path,
+            page_num=req.page,
+            doc_id=req.doc_id,
+            revised_text=req.revised_text,
+            pdf_patches=req.pdf_patches,
+        )
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+class PdfPreviewPageReq(BaseModel):
+    doc_id: str
+    page: int = 1
+    dpi: int = 175
+    revised_text: str | None = None
+    pdf_patches: list[dict[str, Any]] | None = None
+
+
+@app.post("/api/pdf-reader/preview-page")
+def api_pdf_reader_preview_page(req: PdfPreviewPageReq) -> Response:
+    try:
+        raw = render_patched_pdf_page_png(
+            doc_id=req.doc_id,
+            page_num=req.page,
+            dpi=req.dpi,
+            revised_text=req.revised_text,
+            pdf_patches=req.pdf_patches,
+        )
+        return Response(content=raw, media_type="image/png", headers={"Cache-Control": "no-store"})
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+class WordReaderInfoReq(BaseModel):
+    doc_id: str
+    title: str = ""
+    revised_text: str | None = None
+    force_refresh: bool = False
+
+
+@app.post("/api/word-reader/info")
+def api_word_reader_info(req: WordReaderInfoReq) -> dict[str, Any]:
+    try:
+        return get_word_reader_info(
+            doc_id=req.doc_id,
+            title=req.title,
+            revised_text=req.revised_text,
+            force_refresh=req.force_refresh,
+        )
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/word-reader/page")
+def api_word_reader_page(
+    doc_id: str,
+    preview_key: str = "orig",
+    page: int = 1,
+    dpi: int = 175,
+) -> Response:
+    try:
+        raw = render_word_preview_page_png(
+            doc_id=doc_id,
+            preview_key=preview_key,
+            page_num=page,
+            dpi=dpi,
+        )
+        return Response(content=raw, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+    except Exception as e:
+        raise HTTPException(404, str(e))
+
+
 class WorkspaceFigureReq(BaseModel):
     rel: str
 
@@ -843,6 +935,32 @@ def api_export_latex(req: ExportLatexReq) -> Response:
     )
 
 
+class ExportPdfReq(BaseModel):
+    doc_id: str
+    title: str = "manuscript"
+    revised_text: str | None = None
+    pdf_patches: list[dict[str, Any]] | None = None
+    source_filename: str | None = None
+
+
+@app.post("/api/manuscript/export-pdf")
+def api_export_pdf(req: ExportPdfReq) -> Response:
+    try:
+        raw = export_pdf_bytes(
+            doc_id=req.doc_id,
+            revised_text=req.revised_text,
+            pdf_patches=req.pdf_patches,
+        )
+        stem = _safe_export_stem(req.source_filename, req.title, "manuscript")
+        return Response(
+            content=raw,
+            media_type="application/pdf",
+            headers={"Content-Disposition": _content_disposition(f"{stem}.pdf")},
+        )
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
 class ExportTextReq(BaseModel):
     title: str
     content: str
@@ -931,10 +1049,67 @@ async def api_chat_stream(req: OmniChatReq) -> StreamingResponse:
     return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
+class SourceEditAgentReq(BaseModel):
+    content: str
+    instruction: str
+    source_type: str = "auto"
+    venue: str = "CVPR / ICCV"
+    selected_text: str = ""
+    selection_start: int | None = None
+    selection_end: int | None = None
+    cursor_line: int | None = None
+
+
+@app.post("/api/agent/source-edit")
+async def api_agent_source_edit(req: SourceEditAgentReq) -> StreamingResponse:
+    async def event_gen():
+        async for evt in stream_source_edit_agent(
+            content=req.content,
+            instruction=req.instruction,
+            source_type=req.source_type,
+            venue=req.venue,
+            selected_text=req.selected_text,
+            selection_start=req.selection_start,
+            selection_end=req.selection_end,
+            cursor_line=req.cursor_line,
+        ):
+            yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
 # ---------- Formula Placement & Consistency Studio ----------
+class FormulaAnalyzeReq(BaseModel):
+    text: str
+    pdf_doc_id: str | None = None
+
+
 @app.post("/api/formula/analyze")
-def api_formula_analyze(req: TextReq) -> dict[str, Any]:
-    return analyze_formulas_and_placements(req.text)
+def api_formula_analyze(req: FormulaAnalyzeReq) -> dict[str, Any]:
+    return analyze_formulas_and_placements(req.text, pdf_doc_id=req.pdf_doc_id)
+
+
+class FormulaAdviseReq(BaseModel):
+    text: str
+    venue: str = "CVPR / ICCV"
+    source_type: str = "auto"
+    pdf_doc_id: str | None = None
+    instruction: str = ""
+
+
+@app.post("/api/formula/advise")
+async def api_formula_advise(req: FormulaAdviseReq) -> StreamingResponse:
+    async def event_gen():
+        async for evt in stream_corpus_formula_advisor(
+            text=req.text,
+            venue=req.venue,
+            source_type=req.source_type,
+            pdf_doc_id=req.pdf_doc_id,
+            instruction=req.instruction,
+        ):
+            yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
 class FormulaRebuildReq(BaseModel):
@@ -946,6 +1121,27 @@ class FormulaRebuildReq(BaseModel):
 @app.post("/api/formula/rebuild")
 def api_formula_rebuild(req: FormulaRebuildReq) -> dict[str, Any]:
     return rebuild_manuscript_from_blocks(req.blocks, sync_refs=req.sync_refs, source_type=req.source_type)
+
+
+class FormulaApplyReq(BaseModel):
+    content: str
+    recommendation: dict[str, Any]
+    source_type: str = "auto"
+    workspace_root: str | None = None
+    active_file: str | None = None
+    pdf_doc_id: str | None = None
+
+
+@app.post("/api/formula/apply")
+def api_formula_apply(req: FormulaApplyReq) -> dict[str, Any]:
+    return apply_formula_recommendation(
+        content=req.content,
+        recommendation=req.recommendation,
+        source_type=req.source_type,
+        workspace_root=req.workspace_root,
+        active_file=req.active_file,
+        pdf_doc_id=req.pdf_doc_id,
+    )
 
 
 # ---------- Data-to-Figure & Publication Table Studio ----------

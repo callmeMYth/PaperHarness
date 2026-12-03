@@ -39,7 +39,7 @@ import { FigurePatcherStudio, IncomingRasterPayload } from './components/FigureP
 import { ExternalManuscriptAction, ManuscriptStudio } from './components/ManuscriptStudio';
 import { ModelHubModal, TabKey } from './components/ModelHubModal';
 import { Lang, T } from './i18n';
-import { DiagramBlueprint, PaperProject, SavedDiagramItem, SettingsPayload, StudioId, TexWorkspaceInfo } from './types';
+import { DiagramBlueprint, PaperProject, PdfVisualPatch, SavedDiagramItem, SettingsPayload, StudioId, TexWorkspaceInfo } from './types';
 
 declare global {
   interface Window {
@@ -65,6 +65,44 @@ declare global {
     };
   }
 }
+
+const UI_FONT_PRESETS = [
+  {
+    id: 'default',
+    labelZh: '默认现代',
+    labelEn: 'Modern Sans',
+    sans: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif",
+    serif: "'Newsreader', 'Noto Serif SC', Georgia, 'Times New Roman', serif",
+  },
+  {
+    id: 'serif',
+    labelZh: '学术衬线 (Times / 宋体)',
+    labelEn: 'Academic Serif',
+    sans: "'Times New Roman', 'Noto Serif SC', 'SimSun', Georgia, serif",
+    serif: "'Times New Roman', 'Noto Serif SC', 'SimSun', Georgia, serif",
+  },
+  {
+    id: 'yahei',
+    labelZh: '微软雅黑',
+    labelEn: 'Microsoft YaHei',
+    sans: "'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif",
+    serif: "'Microsoft YaHei', 'PingFang SC', sans-serif",
+  },
+  {
+    id: 'songti',
+    labelZh: '宋体精读',
+    labelEn: 'SimSun Serif',
+    sans: "'SimSun', 'Songti SC', 'Times New Roman', serif",
+    serif: "'SimSun', 'Songti SC', 'Times New Roman', serif",
+  },
+  {
+    id: 'mono',
+    labelZh: '清晰等宽',
+    labelEn: 'Clean Mono',
+    sans: "'Cascadia Code', 'JetBrains Mono', Consolas, 'Microsoft YaHei', monospace",
+    serif: "'Cascadia Code', 'JetBrains Mono', Consolas, 'SimSun', monospace",
+  },
+] as const;
 
 interface ChatSession {
   id: string;
@@ -157,6 +195,20 @@ export default function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
+  const [sourceSplitFocus, setSourceSplitFocus] = useState(false);
+  const preSplitSidebarRef = useRef<boolean>(true);
+
+  const handleSourceSplitFocusChange = (expanded: boolean) => {
+    setSourceSplitFocus((cur) => {
+      if (expanded && !cur) {
+        preSplitSidebarRef.current = sidebarOpen;
+        setSidebarOpen(false);
+      } else if (!expanded && cur) {
+        setSidebarOpen(preSplitSidebarRef.current);
+      }
+      return expanded;
+    });
+  };
 
   const [savedDiagrams, setSavedDiagrams] = useState<SavedDiagramItem[]>([]);
   const [activeDiagramId, setActiveDiagramId] = useState<string>('');
@@ -165,7 +217,13 @@ export default function App() {
 
   const [theme, setTheme] = useState<'paper' | 'ink'>('paper');
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('ph_lang') as Lang) || 'zh');
-  const [uiZoom, setUiZoom] = useState<number>(() => Number(localStorage.getItem('ph_zoom') || '100'));
+  const [uiZoom, setUiZoom] = useState<number>(() => {
+    const raw = Number(localStorage.getItem('ph_zoom') || '100');
+    return Number.isFinite(raw) ? Math.max(80, Math.min(140, Math.round(raw))) : 100;
+  });
+  const [uiFontPreset, setUiFontPreset] = useState<string>(() => localStorage.getItem('ph_font_preset') || 'default');
+  const [fontPopoverOpen, setFontPopoverOpen] = useState(false);
+  const fontPopoverRef = useRef<HTMLDivElement>(null);
   const [modelHubOpen, setModelHubOpen] = useState(false);
   const [hubInitialTab, setHubInitialTab] = useState<TabKey>('domestic');
   const openModelHub = (tab: TabKey = 'domestic') => {
@@ -211,6 +269,7 @@ export default function App() {
   const setOriginalContent = (val: string) => patchActiveProject({ originalContent: val });
   const setVenue = (val: string) => patchActiveProject({ venue: val });
   const setBibtex = (val: string) => patchActiveProject({ bibtex: val });
+  const setPdfPatches = (patches: PdfVisualPatch[]) => patchActiveProject({ pdfPatches: patches });
 
   const [patcherSvg, setPatcherSvg] = useState('');
   const [incomingRaster, setIncomingRaster] = useState<IncomingRasterPayload | null>(null);
@@ -254,9 +313,51 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
-    localStorage.setItem('ph_zoom', String(uiZoom));
-    document.documentElement.style.fontSize = `${(14 * uiZoom) / 100}px`;
+    const clamped = Math.max(80, Math.min(140, Math.round(uiZoom)));
+    localStorage.setItem('ph_zoom', String(clamped));
+    (document.documentElement.style as any).zoom = clamped === 100 ? '' : String(clamped / 100);
+    document.documentElement.style.fontSize = '14.5px';
   }, [uiZoom]);
+
+  useEffect(() => {
+    localStorage.setItem('ph_font_preset', uiFontPreset);
+    const preset = UI_FONT_PRESETS.find((p) => p.id === uiFontPreset) || UI_FONT_PRESETS[0];
+    document.documentElement.style.setProperty('--font-sans', preset.sans);
+    document.documentElement.style.setProperty('--font-serif', preset.serif);
+  }, [uiFontPreset]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          setUiZoom((z) => Math.min(140, z + 5));
+        } else if (e.key === '-') {
+          e.preventDefault();
+          setUiZoom((z) => Math.max(80, z - 5));
+        } else if (e.key === '0') {
+          e.preventDefault();
+          setUiZoom(100);
+        }
+      } else if (e.key === 'Escape' && fontPopoverOpen) {
+        setFontPopoverOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fontPopoverOpen]);
+
+  useEffect(() => {
+    if (!fontPopoverOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (fontPopoverRef.current?.contains(target)) return;
+      if (target?.closest('[data-font-trigger="true"]')) return;
+      setFontPopoverOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [fontPopoverOpen]);
 
   // Persist lightweight text-only session history (strip bulky base64 images before saving to localStorage)
   useEffect(() => {
@@ -586,6 +687,9 @@ export default function App() {
   };
 
   const openToolStudio = (st: StudioId, byAgent = false) => {
+    if (st !== 'manuscript' && sourceSplitFocus) {
+      handleSourceSplitFocusChange(false);
+    }
     setActiveTool(st);
     setAutoOpened(byAgent);
     setWorkspaceOpen(true);
@@ -864,6 +968,38 @@ export default function App() {
     }
   };
 
+  const handleExportPdf = async () => {
+    const pid = activeProject.pdfDocId || activeProject.sourceDocId;
+    if (!pid) {
+      notify(lang === 'zh' ? '当前论文没有原始 PDF 文件，无法导出原排版 PDF' : 'No original PDF available');
+      return;
+    }
+    try {
+      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
+      const res = await downloadBlob(
+        '/api/manuscript/export-pdf',
+        {
+          doc_id: pid,
+          title,
+          revised_text: content,
+          pdf_patches: activeProject.pdfPatches || [],
+          source_filename: activeProject.sourceFilename || `${baseStem}.pdf`,
+        },
+        `${baseStem}.pdf`,
+      );
+      if (res.saved && !res.path) {
+        const hasChanges = content !== originalContent || (activeProject.pdfPatches?.length || 0) > 0;
+        notify(
+          hasChanges
+            ? (lang === 'zh' ? '已按原排版原位导出修改后的 .pdf' : 'Exported in-place patched .pdf')
+            : (lang === 'zh' ? '已无损导出原版 .pdf（零改动）' : 'Exported original .pdf'),
+        );
+      }
+    } catch (e: any) {
+      notify(e.message);
+    }
+  };
+
   const handleExportText = async () => {
     try {
       const origExt = (activeProject.sourceFilename || '').toLowerCase().endsWith('.txt') ? '.txt' : '.md';
@@ -1024,6 +1160,23 @@ export default function App() {
             <FolderOpen size={13} /> {lang === 'zh' ? '导出位置' : 'Exports'}
           </button>
 
+          {activeProject.kind === 'pdf' && activeProject.pdfDocId && (
+            <button
+              className="titlebar-chip accent"
+              onClick={handleExportPdf}
+              title={
+                lang === 'zh'
+                  ? 'PDF 进 → 原排版 PDF 出：未改区域 100% 保持原版 PDF，仅在主动修改/微调处原位矢量更新'
+                  : 'Lossless PDF-in / PDF-out export (patches only edited regions in place)'
+              }
+            >
+              <FileText size={13} />{' '}
+              {content !== originalContent || (activeProject.pdfPatches?.length || 0) > 0
+                ? (lang === 'zh' ? '原排版微调 .pdf' : 'Patched .pdf')
+                : (lang === 'zh' ? '原格式 .pdf' : '.pdf')}
+            </button>
+          )}
+
           {activeProject.kind === 'md' && (
             <button
               className="titlebar-chip accent"
@@ -1043,7 +1196,7 @@ export default function App() {
             title={
               activeProject.kind === 'tex' || activeProject.kind === 'latex_dir'
                 ? (lang === 'zh' ? '原格式无损导出 .tex（100% 保留原始导言区、宏包、注释、换行与编码）' : 'Lossless original-template .tex export')
-                : t.export_tex
+                : (lang === 'zh' ? '另存为 LaTeX .tex（跨格式转换）' : t.export_tex)
             }
           >
             <FileCode2 size={13} /> {activeProject.kind === 'tex' || activeProject.kind === 'latex_dir' ? (lang === 'zh' ? '原格式 .tex' : '.tex') : '.tex'}
@@ -1060,12 +1213,14 @@ export default function App() {
           )}
 
           <button
-            className={`titlebar-chip ${activeProject.kind === 'docx' || activeProject.kind === 'pdf' || activeProject.kind === 'sample' ? 'accent' : ''}`}
+            className={`titlebar-chip ${activeProject.kind === 'docx' || activeProject.kind === 'sample' ? 'accent' : ''}`}
             onClick={() => handleExportWord(false)}
             title={
               activeProject.kind === 'docx'
                 ? (lang === 'zh' ? '基于原 Word 模板原位更新（100% 保留原字体、页边距、页眉页脚、分栏、插图、表格、引用域与公式）' : 'Lossless in-place .docx export preserving 100% original layout')
-                : t.export_docx
+                : activeProject.kind === 'pdf'
+                  ? (lang === 'zh' ? '另存为单栏 Word（跨格式转换；如需 100% 保持原 PDF 排版请点左侧「原格式 .pdf」）' : 'Convert to clean .docx (use .pdf export for exact original PDF layout)')
+                  : t.export_docx
             }
           >
             <FileText size={13} />{' '}
@@ -1100,6 +1255,7 @@ export default function App() {
             className={`rail-icon-btn ${activeTool === null ? 'active' : ''}`}
             title={lang === 'zh' ? '对话主页' : 'Conversation Home'}
             onClick={() => {
+              if (sourceSplitFocus) handleSourceSplitFocusChange(false);
               setActiveTool(null);
               setWorkspaceOpen(true);
               setSidebarOpen(true);
@@ -1148,12 +1304,95 @@ export default function App() {
           </button>
 
           <button
-            className="rail-text-chip"
-            title={lang === 'zh' ? `字号缩放 ${uiZoom}%` : `Scale ${uiZoom}%`}
-            onClick={() => setUiZoom((z) => (z >= 120 ? 100 : z + 10))}
+            data-font-trigger="true"
+            className={`rail-text-chip ${fontPopoverOpen || uiZoom !== 100 || uiFontPreset !== 'default' ? 'active' : ''}`}
+            title={lang === 'zh' ? `字体与字号调节 (${uiZoom}%)` : `Font & Zoom (${uiZoom}%)`}
+            onClick={() => setFontPopoverOpen((v) => !v)}
           >
-            {uiZoom === 100 ? 'A+' : `${uiZoom}%`}
+            {uiZoom === 100 ? 'Aa' : `${uiZoom}%`}
           </button>
+
+          {fontPopoverOpen && (
+            <div ref={fontPopoverRef} className="font-zoom-popover view-fade" role="dialog" aria-label={lang === 'zh' ? '字体与字号调节' : 'Font & Zoom'}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                <span style={{ fontWeight: 700, fontSize: 13, color: 'var(--ink-primary)' }}>
+                  {lang === 'zh' ? '字体与字号调节' : 'Font & Scale'}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ height: 24, padding: '0 6px', fontSize: 11.5 }}
+                  onClick={() => {
+                    setUiZoom(100);
+                    setUiFontPreset('default');
+                  }}
+                >
+                  {lang === 'zh' ? '恢复默认' : 'Reset'}
+                </button>
+              </div>
+
+              <div className="field-label" style={{ marginBottom: 6 }}>
+                {lang === 'zh' ? `全局字号缩放 (${uiZoom}%)` : `UI Scale (${uiZoom}%)`}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1, height: 30 }}
+                  onClick={() => setUiZoom((z) => Math.max(80, z - 5))}
+                  disabled={uiZoom <= 80}
+                >
+                  A-
+                </button>
+                <span className="mono" style={{ minWidth: 46, textAlign: 'center', fontWeight: 700, fontSize: 13 }}>
+                  {uiZoom}%
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1, height: 30 }}
+                  onClick={() => setUiZoom((z) => Math.min(140, z + 5))}
+                  disabled={uiZoom >= 140}
+                >
+                  A+
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 12 }}>
+                {[85, 90, 100, 110, 120, 130].map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    className={`font-preset-chip ${uiZoom === pct ? 'active' : ''}`}
+                    onClick={() => setUiZoom(pct)}
+                  >
+                    {pct}%
+                  </button>
+                ))}
+              </div>
+
+              <div className="field-label" style={{ marginBottom: 6 }}>
+                {lang === 'zh' ? '界面与阅读字体' : 'Font Family'}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {UI_FONT_PRESETS.map((fp) => (
+                  <button
+                    key={fp.id}
+                    type="button"
+                    className={`font-family-option ${uiFontPreset === fp.id ? 'active' : ''}`}
+                    style={{ fontFamily: fp.sans }}
+                    onClick={() => setUiFontPreset(fp.id)}
+                  >
+                    <span>{lang === 'zh' ? fp.labelZh : fp.labelEn}</span>
+                    {uiFontPreset === fp.id && <span style={{ fontSize: 11, fontWeight: 700 }}>✓</span>}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ marginTop: 9, fontSize: 11, color: 'var(--ink-muted)' }}>
+                {lang === 'zh' ? '快捷键：Ctrl + / - 缩放，Ctrl + 0 复位' : 'Shortcuts: Ctrl + / - zoom, Ctrl + 0 reset'}
+              </div>
+            </div>
+          )}
 
           <button
             className="rail-icon-btn"
@@ -1383,50 +1622,52 @@ export default function App() {
           </aside>
         )}
 
-        {/* 3. PRIMARY CONVERSATION PANE (Always center-stage! Supports true multi-chat concurrency) */}
-        <ConversationPane
-          lang={lang}
-          sessionId={activeSession.id}
-          sessionTitle={activeSession.title}
-          messages={activeSession.messages}
-          projects={projects}
-          activeProjectId={activeProject.id}
-          isStreaming={Boolean(streamingMap[activeSession.id])}
-          runningCount={runningCount}
-          sidebarOpen={sidebarOpen}
-          workspaceOpen={workspaceOpen}
-          workspaceContext={{
-            studio: activeTool || 'manuscript',
-            source_type: activeProject.kind,
-            title,
-            venue,
-            manuscript: content,
-            bibtex,
-            latex_workspace: texWorkspace
-              ? {
-                  root_dir: texWorkspace.root_dir,
-                  active_file: texWorkspace.active_file,
-                  tex_files: texWorkspace.tex_files.map((f) => f.rel),
-                  figures: texWorkspace.figures.map((f) => f.rel),
-                }
-              : null,
-          }}
-          externalAttachImage={externalAttachImg}
-          externalMentionProject={externalMentionProject}
-          onSelectProject={(pid) => handleSelectProject(pid, true)}
-          onMessagesChange={handleUpdateSessionMessages}
-          onStreamingChange={handleStreamingChange}
-          onAbortSession={handleAbortSession}
-          onToggleSidebar={() => setSidebarOpen((v) => !v)}
-          onToggleWorkspace={() => setWorkspaceOpen((v) => !v)}
-          onNewChat={handleNewChat}
-          onImportDocFiles={(files) => handleImportFiles(files)}
-          onPickImportDoc={triggerNativeOrWebImport}
-          onOpenModelHub={() => openModelHub('domestic')}
-          onUiAction={handleOmniUiAction}
-          onJumpStudio={(st) => openToolStudio(st, false)}
-          onNotify={notify}
-        />
+        {/* 3. PRIMARY CONVERSATION PANE (Auto-collapses when Source 50/50 Split Preview is expanded!) */}
+        {!sourceSplitFocus && (
+          <ConversationPane
+            lang={lang}
+            sessionId={activeSession.id}
+            sessionTitle={activeSession.title}
+            messages={activeSession.messages}
+            projects={projects}
+            activeProjectId={activeProject.id}
+            isStreaming={Boolean(streamingMap[activeSession.id])}
+            runningCount={runningCount}
+            sidebarOpen={sidebarOpen}
+            workspaceOpen={workspaceOpen}
+            workspaceContext={{
+              studio: activeTool || 'manuscript',
+              source_type: activeProject.kind,
+              title,
+              venue,
+              manuscript: content,
+              bibtex,
+              latex_workspace: texWorkspace
+                ? {
+                    root_dir: texWorkspace.root_dir,
+                    active_file: texWorkspace.active_file,
+                    tex_files: texWorkspace.tex_files.map((f) => f.rel),
+                    figures: texWorkspace.figures.map((f) => f.rel),
+                  }
+                : null,
+            }}
+            externalAttachImage={externalAttachImg}
+            externalMentionProject={externalMentionProject}
+            onSelectProject={(pid) => handleSelectProject(pid, true)}
+            onMessagesChange={handleUpdateSessionMessages}
+            onStreamingChange={handleStreamingChange}
+            onAbortSession={handleAbortSession}
+            onToggleSidebar={() => setSidebarOpen((v) => !v)}
+            onToggleWorkspace={() => setWorkspaceOpen((v) => !v)}
+            onNewChat={handleNewChat}
+            onImportDocFiles={(files) => handleImportFiles(files)}
+            onPickImportDoc={triggerNativeOrWebImport}
+            onOpenModelHub={() => openModelHub('domestic')}
+            onUiAction={handleOmniUiAction}
+            onJumpStudio={(st) => openToolStudio(st, false)}
+            onNotify={notify}
+          />
+        )}
 
         {/* 4. DYNAMIC AUTO-OPEN TOOL WORKSPACE STAGE */}
         {workspaceOpen && (
@@ -1482,6 +1723,7 @@ export default function App() {
                           key={st.id}
                           className={`mini-tab ${activeTool === st.id ? 'active' : ''}`}
                           onClick={() => {
+                            if (st.id !== 'manuscript' && sourceSplitFocus) handleSourceSplitFocusChange(false);
                             setActiveTool(st.id);
                             setAutoOpened(false);
                           }}
@@ -1492,9 +1734,22 @@ export default function App() {
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                    {sourceSplitFocus && (
+                      <button
+                        className="btn btn-sm"
+                        style={{ height: 26, fontSize: 11.5 }}
+                        onClick={() => handleSourceSplitFocusChange(false)}
+                        title={lang === 'zh' ? '恢复左侧对话栏与论文列表' : 'Restore chat & sidebar'}
+                      >
+                        {lang === 'zh' ? '恢复对话栏' : 'Show Chat'}
+                      </button>
+                    )}
                     <button
                       className="icon-flat-btn"
-                      onClick={() => setActiveTool(null)}
+                      onClick={() => {
+                        if (sourceSplitFocus) handleSourceSplitFocusChange(false);
+                        setActiveTool(null);
+                      }}
                       title={lang === 'zh' ? '收起工作台返回简洁画布' : 'Return to clean canvas'}
                     >
                       <X size={15.5} />
@@ -1510,16 +1765,22 @@ export default function App() {
                       title={title}
                       author={activeProject.author}
                       sourceKind={activeProject.kind}
+                      sourceDocId={activeProject.sourceDocId}
                       content={content}
                       originalContent={originalContent}
                       venue={venue}
                       bibtex={bibtex}
                       pdfDocId={activeProject.pdfDocId}
+                      pdfPatches={activeProject.pdfPatches || []}
+                      onPdfPatchesChange={setPdfPatches}
                       compiledPdf={texWorkspace?.compiled_pdf}
                       externalAction={externalManuscript}
                       hasWorkspace={Boolean(texWorkspace)}
                       workspaceRootDir={texWorkspace?.root_dir}
                       workspaceMainTex={texWorkspace?.main_tex}
+                      workspaceActiveFile={texWorkspace?.active_file}
+                      sourceSplitFocus={sourceSplitFocus}
+                      onSourceSplitFocusChange={handleSourceSplitFocusChange}
                       onPatchWorkspaceFigure={handleOpenWorkspaceFigureInPatcher}
                       onContentChange={setContent}
                       onVenueChange={setVenue}

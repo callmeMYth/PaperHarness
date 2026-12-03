@@ -17,7 +17,7 @@
   - **桌面壳层**：`pywebview`（Microsoft Edge WebView2 无边框窗口 `frameless=True`，提供原生文件/文件夹选择框、拖拽完整路径捕获与窗口控制桥 `window.pywebview.api`）
   - **后端引擎**：Python 3.12 + FastAPI + Uvicorn（默认监听 `127.0.0.1:8765`，端口被占用时桌面端自动分配空闲端口）+ `httpx` + `PyMuPDF (pymupdf)` + `python-docx` + `python-pptx` + `matplotlib` + `Pillow` + `BeautifulSoup4`
   - **前端界面**：React 18 + TypeScript（严格模式）+ Vite 6 + `katex` + `lucide-react`
-  - **学术语料底座**：内置 3,000 篇顶会论文语料技能包 `skills/academic-polish/`（104,474 句 + int8 向量索引 `embeddings_i8.npz`，单文件最大 41.1 MB < GitHub 50 MB 限制）
+  - **学术语料底座**：内置 3,000 篇顶会论文语料技能包 `skills/academic-polish/`（104,474 句 gzip 压缩语料 `examples.jsonl.gz` 仅 **6.48 MB**，BM25 内存倒排秒级检索，整包由 79.5 MB 零损瘦身至 6.58 MB）
   - **分发与升级**：PyInstaller `--onedir --windowed` 免安装便携版（`build_exe.py`）+ GitHub Releases **~1.5 MB 增量热补丁**（`PaperHarness_patch.zip` -> `local_data/app_patch/`）
 
 ### 本机开发与验证必知约束（避坑必读）
@@ -50,7 +50,7 @@
 | `启动_PaperHarness.bat` | 用户双击启动入口：开启延迟变量扩展，遍历全部 `where python` 校验依赖完整性，优先使用 `pythonw.exe` 无黑框启动 `launch_desktop.py`。 |
 | `开发模式_修改代码热更新.bat` | 前后端分离热重载开发脚本。 |
 | `重新构建前端.bat` | 一键执行 `frontend` 下的 `npm run build`。 |
-| `build_exe.py` | PyInstaller 便携版打包脚本：打包 `frontend/dist` 与 `skills/academic-polish` 至 `release/PaperHarness/PaperHarness.exe`，剔除 `torch/scipy/pandas` 等冗余大包。 |
+| `build_exe.py` | PyInstaller 便携版打包脚本：打包 `frontend/dist` 与瘦身后 `skills/academic-polish`（6.58 MB）至 `release/PaperHarness/PaperHarness.exe`，剔除 `torch/scipy/pandas/numba/tests` 等冗余大包并在 `_slim_portable_bundle()` 中自动裁剪冗余 MKL DLL、测试目录与重复字库。 |
 | `manage_knowledge_pack.py` | 维护者专用 CLI（对普通用户隐藏）：语料灌入 `ingest`、导出微调数据 `export-sft`、打包热插拔语料覆盖包 `package-override`。 |
 | `.github/workflows/ci-and-release.yml` | GitHub Actions：Linux 跑前端 `tsc && vite build` + 后端冒烟测试；打 `v*` tag 或手动触发时在 Windows 构建完整包 `PaperHarness_Windows_x64.zip` 与 **~1.5 MB 增量补丁 `PaperHarness_patch.zip`** 并自动发布 Release。 |
 
@@ -60,13 +60,13 @@
 | `backend/version.py` | 全局版本号 `APP_VERSION = "2.1.0"` 与仓库常量 `GITHUB_REPO = "callmeMYth/PaperHarness"`。 |
 | `backend/config.py` | 路径解析（兼容源码与 PyInstaller `_MEIPASS`）、热插拔语料目录发现 `get_skill_dir()`、厂商预设列表 `_PRESET_SPECS`（国内 9 家 + 统一 `第三方 (claude_relay)` + 本地 3 家）、`load_settings()` / `save_settings()` / `mask_key()`。 |
 | `backend/main.py` | FastAPI 实例、全部 `/api/*` 路由定义，以及静态前端托管（**优先挂载 `local_data/app_patch/frontend/dist`**，回退 `frontend/dist`）。 |
-| `backend/services/llm_gateway.py` | 多协议大模型网关：实时 `/models` 探测；`anthropic_relay` 按模型名自动分流 **Claude 原生 `/v1/messages`**、**Gemini 原生 `v1beta :streamGenerateContent?alt=sse`**、**OpenAI `/v1/chat/completions`**；实时分离 `thinking` 与 `text` 流（含 `<think>` 标签流式切分）；HTML 网页响应拦截；HTTP 429/502/503/529 指数退避自动重试（3 次）；学术润色/双步防翻译腔引擎 `stream_academic_agent()`（注入按 `source_type` 区分的严格原格式锁定约束；英文润色 `polish` 强制通过 `_split_manuscript_into_sections()` 按章节/分段推进并逐句输出 `suggest`/`keep` 建议卡片，禁止一次性改写全文）。 |
+| `backend/services/llm_gateway.py` | 多协议大模型网关：实时 `/models` 探测；`anthropic_relay` 按模型名自动分流 **Claude 原生 `/v1/messages`**、**Gemini 原生 `v1beta :streamGenerateContent?alt=sse`**、**OpenAI `/v1/chat/completions`**；实时分离 `thinking` 与 `text` 流（含 `<think>` 标签流式切分）；HTML 网页响应拦截；HTTP 429/502/503/529 指数退避自动重试（3 次）；学术润色/双步防翻译腔引擎 `stream_academic_agent()`（注入按 `source_type` 区分的严格原格式锁定约束；英文润色 `polish` 强制通过 `_split_manuscript_into_sections()` 按章节/分段推进并逐句输出 `suggest`/`keep` 建议卡片，禁止一次性改写全文）；源码悬浮条精准改稿智能体 `stream_source_edit_agent()`（支持选区精准替换与全稿外科手术式补丁 `_apply_surgical_source_edits()`，严格按原文档格式锁定）。 |
 | `backend/services/omni_agent.py` | 全站多模态调度智能体 `stream_omni_chat()`：注入长期记忆 + 当前论文 + `@引用论文` 上下文，解析模型输出的 ```` ```tool_call ```` JSON 块并流式执行 11 种工具，推送 `ui_action` 联动右侧工作台；向 `edit_manuscript` 传递 `source_type` 防止润色/改写混入异构标记；对话结束后异步触发 `auto_distill_memories()`。 |
 | `backend/services/state_and_memory.py` | 本机磁盘持久化与三层记忆系统：`load_app_state()` / `save_app_state()`（自动压缩超长历史 base64 并重绑活跃 LaTeX 目录）；`load_memories()`、用户偏好记忆 CRUD、单篇论文记忆 CRUD、Prompt 格式化 `format_memories_for_prompt()`、后台静默记忆提炼 `auto_distill_memories()`。 |
 | `backend/services/updater.py` | GitHub 增量热更新器：`get_version_info()`、`check_github_update()`（内置 `api.github.com` 403 限流自动回退 GitHub Web JSON 接口）、`apply_hot_patch()`（支持 `ghfast.top` / `gh-proxy.com` 镜像回退、ZIP 校验、原子替换至 `local_data/app_patch/` 并备份上一版）、`rollback_hot_patch()`、`trigger_self_restart()`。 |
-| `backend/services/doc_io.py` | **多格式文档无损往返 I/O 与 PDF 渲染**：`import_pdf_bytes()`（持久化 `source.pdf`）；`import_docx_bytes()`（持久化原版 `source.docx` + 结构映射 `source_map.json` v2 + 提取内嵌图片至 `media/` + 递归将 OMML `<m:oMath>` 转 LaTeX + 识别 `<w:fldSimple>`）；`import_tex_bytes()`（持久化 `source.tex`/`source_meta.json`，以 `split_tex_document_lossless()` 精确切分 `(preamble, body, postamble)` 保留 BOM 与 CRLF/LF）；`export_docx_bytes()`（有 `doc_id` 时走 `_patch_source_docx_bytes()` **原位 XML 补丁**：未改时 100% 字节级一致，修改后通过 Run 级 Diff 与单调 DP 对齐原样保留页边距/分栏 `<w:sectPr>`/页眉页脚/样式字体色号/插图锚点/表格边框底纹/Word 引用域/超链接/书签/未改 OMML 公式，支持修订版与洁净版；无源文件时回退增强版 `_build_fresh_docx_bytes()`）；`export_latex_bytes()`（无损拼回 `preamble+content+postamble`、恢复原换行与 BOM、不重复 `\begin{document}`/`\maketitle`、子文件不包假模板）；`get_pdf_reader_info()`、`render_pdf_page_png()`。 |
+| `backend/services/doc_io.py` | **多格式文档无损往返 I/O、Word 整体分页精读与 PDF 原位微调引擎**：`import_pdf_bytes()`（持久化原版 `source.pdf` + 双栏阅读顺序结构映射 `pdf_map.json`，提取每块精确坐标/字体/字号/行距/对齐/底色）；`get_pdf_page_blocks()` / `get_pdf_block_page_hints()`；`render_patched_pdf_page_png()`（单页实时矢量补丁预览，显式微调块按用户字号 `scale_low=1.0` 保真渲染）；`export_pdf_bytes()`（**PDF 进 → 原排版 PDF 出**）；`import_docx_bytes()`（持久化原版 `source.docx` + 结构映射 `source_map.json` v2 + 提取内嵌图片与 OMML 公式）；**`get_word_reader_info()` / `render_word_preview_page_png()`（整体 Word 精读引擎：优先通过隔离 `DispatchEx("Word.Application")` / WPS / LibreOffice 将 `.docx` 静默转为带目录书签的缓存分页 PDF 供 PyMuPDF 1:1 高清渲染，无 Office 环境自动降级为 OOXML 几何分页模型）**；`import_tex_bytes()`；`export_docx_bytes()`（有 `doc_id` 时走 `_patch_source_docx_bytes()` 原位 XML 补丁）；`export_latex_bytes()`；`get_pdf_reader_info()`、`render_pdf_page_png()`。 |
 | `backend/services/tex_workspace.py` | 完整 LaTeX 项目文件夹/Overleaf `.zip` 管理：`scan_latex_workspace()`（采用 `split_tex_document_lossless()` 保留 `preamble`/`postamble`、忽略 `%` 注释行、检测 `compiled_pdf`、合并 `.bib`）；`read_workspace_text_file()` / `save_workspace_text_file()`（显式支持 `root_dir` 与 `postamble`，自动读取原文件或 `.bak` 的 CRLF/LF 与 UTF-8 BOM 并无损写回）；`get_full_paper_preview()`；`read_workspace_asset_preview(ref, root_dir)`；`export_submission_zip_bytes(root_dir, override_files)`（支持把未保存的内存修改无损打入纯净投稿包）。 |
-| `backend/services/formula_studio.py` | 公式块解析、编号一致性与位置推荐：`split_paragraphs_preserving_blocks()`（保护 `figure*`/`table*`/`abstract`/列表，记录标题 `raw` 与公式 `orig_env`/`orig_latex`/`raw`）；符号冲突审计；`rebuild_manuscript_from_blocks(..., source_type)`（原样保留未改公式、章节 `\label{...}` 与原公式环境 `align`/`equation*`/`\[...\]`/`$$...$$`，绝不向 Word/Markdown 注入 `\begin{equation}`）。 |
+| `backend/services/formula_studio.py` | **整篇论文视角 + 3,000 篇顶会语料驱动的公式排版与建议引擎**：`split_paragraphs_preserving_blocks()`（保护 `figure*`/`table*`/`abstract`/列表，记录章节归属 `section`、PDF 页码 `page`、标题 `raw` 与公式 `orig_env`/`orig_latex`/`raw`）；`analyze_formulas_and_placements()`（全文符号冲突审计、尾标点与 `where`/其中 衔接检查、双栏超宽风险检测、未引用公式检测、复杂行内公式体检，零写死假公式）；**`stream_corpus_formula_advisor()`（检索内置 104,474 句 3,000 篇顶会语料库，内置 `_repair_json_latex_escapes()` 防止 LaTeX 单反斜杠破坏 JSON 解析）**；**`apply_formula_recommendation()`（跨格式精准导入：支持 CRLF/空白容错替换、多文件 LaTeX 子文件自动定位写回并备份 `.bak`、Word `$$...$$` 格式锁，以及 PDF 论文自动生成页面可视化公式补丁 `pdf_visual_patch`）**；`rebuild_manuscript_from_blocks(..., source_type)`（原样保留未改公式、章节 `\label{...}` 与原公式环境）。 |
 | `backend/services/diagram_studio.py` | **顶刊流程图与 1:1 可编辑 PPTX 引擎**（下一阶段重点打磨对象）：4 种布局原型（`pipeline` / `dual_branch` / `zoom_callout` / `sample_left`）、确定性网格排版 `compute_clean_grid_layout()`、避障正交走廊布线器 `compute_routed_edges()`（SVG / PDF / PNG / PPTX 四端严格共用同一套几何坐标）、13 种 2.5D 深度学习矢量图标生成 `make_procedural_icon_png()`、4 阶段多智能体协同生成流水线 `stream_concurrent_diagram_agents()`（总架构师 -> 并发阶段绘制员 -> 幻觉连线审查官 -> 确定性排版 + 可选 VLM 视觉自检 -> PPTX）。 |
 | `backend/services/chart_table_studio.py` | 智能数据绘图与出版级三线表：CSV 数据特征分析与图表推荐、7 种顶会配色与 8 种期刊预设、防重叠 Matplotlib 代码生成与安全执行（600 DPI PNG / SVG / PDF）、LaTeX `booktabs` 与 Word 原生三线表生成（自动加粗最优、下划线次优）。 |
 | `backend/services/figure_patcher.py` | 安全改图文字：SVG 矢量 `<text>` 节点无损编辑与位移 `patch_svg_text_nodes()`；PDF 插图文字框提取 `inspect_pdf_figure()`；位图选区内背景采样覆盖重写 + **框外 0.00% 像素改动完整性校验** `patch_raster_figure()`。 |
@@ -78,13 +78,15 @@
 ### 2.3 前端模块（`frontend/src/`）
 | 文件路径 | 核心职责与状态契约 |
 | :--- | :--- |
-| `frontend/src/types.ts` | 全局 TypeScript 类型定义：`PaperProject`（含 `postamble`、`sourceFilename`、`sourceDocId`、`pdfDocId`、`author`、`texWorkspace`）、`FormulaBlock`（含 `orig_latex`/`orig_env`/`wrapped_aligned`/`raw`）、`TexWorkspaceInfo`（含 `compiled_pdf`）、`SavedDiagramItem`、`MemoryStorePayload`、`DiagramBlueprint`、`SettingsPayload` 等。 |
-| `frontend/src/api.ts` | 全部后端 REST 接口封装、桌面原生保存对话框桥接 `saveExportBlob()`、`downloadBlob()`（支持 RFC 5987 `filename*=UTF-8''` 中文文件名解码）、SSE 流读取器 `readSse()`（`streamOmniChat` 支持 `AbortSignal`）。 |
+| `frontend/src/types.ts` | 全局 TypeScript 类型定义：`PaperProject`（含 `postamble`、`sourceFilename`、`sourceDocId`、`pdfDocId`、`pdfPatches`、`author`、`texWorkspace`）、`PdfVisualPatch`、`EditCard`（含 `location`/`keep`）、`FormulaBlock`（含 `section`/`page`/`orig_latex`/`orig_env`/`wrapped_aligned`/`raw`）、`FormulaDiagnostic`、`FormulaRecommendation`（含 `corpus_basis`/`can_replace`/`original_snippet`/`revised_snippet`）、`CorpusFormulaExemplar`、`TexWorkspaceInfo`（含 `compiled_pdf`）、`SavedDiagramItem`、`MemoryStorePayload`、`DiagramBlueprint`、`SettingsPayload` 等。 |
+| `frontend/src/api.ts` | 全部后端 REST 接口封装（含 `pdfReaderBlocks`/`pdfPreviewPageBlob`/`wordReaderInfo`）、桌面原生保存对话框桥接 `saveExportBlob()`、`downloadBlob()`（支持 RFC 5987 `filename*=UTF-8''` 中文文件名解码）、SSE 流读取器 `readSse()`（`streamOmniChat`、`streamFormulaAdvisor`、`streamSourceEditAgent` 均支持 `AbortSignal`）。 |
 | `frontend/src/i18n.ts` | 中英双语词典（默认简体中文 `zh`）。 |
-| `frontend/src/App.tsx` | 顶层无边框三栏工作台壳层（**最左窄图标栏 + 可折叠多论文工作区与对话历史侧栏 + 中间主对话窗 + 右侧动态工具工作台**；已移除旧版多余极右侧栏，LaTeX 子文件树内嵌在激活论文下方）。负责启动时从 `/api/state` 恢复状态并自动 `workspaceActivate`、1 秒防抖落盘保存、多会话并发流管理 `streamingMap` + `abortMapRef`、**格式自适应顶栏导出按钮**（按导入类型高亮原格式无损导出：`原格式修订 .docx`+`洁净 .docx` / `原格式 .tex` / `原格式 .md|.txt` / LaTeX `保存`+带未保存内存覆盖的 `打包投稿 .zip`）、向对话透传 `source_type`、启动静默检查 GitHub 热更新、处理 Omni-Agent `ui_action` 事件。 |
+| `frontend/src/App.tsx` | 顶层无边框三栏工作台壳层（**最左窄图标栏 + 可折叠多论文工作区与对话历史侧栏 + 中间主对话窗 + 右侧动态工具工作台**；在「源码编辑」展开对半实时预览时通过 `sourceSplitFocus` 自动临时收起左侧边栏与对话窗，使源码与实时渲染严格 50/50 铺满主视区，收起预览后自动恢复）。负责启动时从 `/api/state` 恢复状态并自动 `workspaceActivate`、1 秒防抖落盘保存、多会话并发流管理 `streamingMap` + `abortMapRef`、**全局字体与字号缩放调节面板**（左下 `Aa` 弹窗支持 80%–140% 根级 CSS `zoom` 无死锁实时缩放、5 套界面字体预设及 `Ctrl + / - / 0` 快捷键）、**格式自适应顶栏导出按钮**、向对话透传 `source_type`、启动静默检查 GitHub 热更新、处理 Omni-Agent `ui_action` 事件。 |
 | `frontend/src/components/ConversationPane.tsx` | 主对话面板：支持 `@论文名` 弹窗多选引用工作区、多图粘贴/拖拽上传、深度思考开关、**0.1 秒实时跳动的深度思考计时器**、停止当前会话按钮、工具执行状态卡片（含 SVG/PNG 预览与一键跳转工作台）、完整学术 Markdown 渲染 `<ChatMarkdown />`。 |
-| `frontend/src/components/ManuscriptStudio.tsx` | 论文精读、源码编辑、公式排版与逐句润色审核室：**「预览」内置双引擎切换**（有原版/已编译 PDF 时默认开启 `PdfPaperReader`「原版 PDF 精读」，可一键切至「实时排版阅读」并切换「单栏精读 / 顶刊双栏」与字号缩放）；右侧「逐句润色建议卡片」内置**按章节切换逐句润色**（支持单句微调、原句地道保留标记 `keep` 与 `下一节` 推进，绝不一次性覆盖全文），采纳卡片内置 `sanitizeEditReplacement()` 防止意外丢失标题前缀/图片占位或拆断段落，公式重排透传 `sourceKind`。 |
-| `frontend/src/components/PdfPaperReader.tsx` | **原版 PDF 高清专业阅读器**：基于后端 PyMuPDF 渲染高分页面，支持页码跳转、PDF 内嵌书签目录条、缩放/适宽、`IntersectionObserver` 懒加载与资源管理器定位。 |
+| `frontend/src/components/ManuscriptStudio.tsx` | 论文整体精读、源码对半实时编辑、整篇公式排版与逐句润色审核室：**①「论文精读」仅保留整体原版「PDF 精读 (`PdfPaperReader`)」与「Word 精读 (`WordPaperReader`)」（已彻底移除独立「实时排版阅读」模式）；②「源码编辑」支持点击「展开预览 (`Ctrl+\`)」自动收起侧栏进入可拖动 50/50 对半分屏（左半屏源码 + 底部悬浮智能体对话条 `SourceFloatingAgentBar`，右半屏实时渲染效果）；③「公式排版」保持左侧整篇论文视图不变，右侧贴靠「3,000 篇顶会语料公式顾问 + 公式清单」面板（点击建议可跨页定位整篇论文，一键采纳写入并支持撤销）；④右侧「逐句润色建议卡片」按章节逐句推进**。 |
+| `frontend/src/components/PdfPaperReader.tsx` | **原版 PDF 高清阅读与交互式原位微调工作台**：基于后端 PyMuPDF 渲染高分页面（页码跳转、书签目录、缩放适宽、懒加载、支持外部 `jumpPageRequest` 联动跳页）；开启「PDF 原位微调」后可直接在原版 PDF 页面上点选任意段落/标题框或新增文本框，支持拖动位移/缩放边框、1pt 方向微调、字号直输与 `A-/A+`、行距/字体/粗斜体/对齐/字色/底色**实时自动同步生效**（按用户显式字号自动扩展框高、不再被紧盒压缩），并与逐句润色修改实时 1:1 同步渲染。 |
+| `frontend/src/components/WordPaperReader.tsx` | **整体 Word (`.docx`) 精读阅读器**：优先加载后端 Word/WPS/LibreOffice 静默生成的 1:1 原版分页页面（带标题书签目录、页码导航、缩放适宽、源码改动后一键「同步最新修改」刷新排版，并支持公式建议按章节联动跳转）；无 Office 环境自动渲染 OOXML 轻量分页视图。 |
+| `frontend/src/components/SourceFloatingAgentBar.tsx` | **源码编辑区底部悬浮智能体对话条**（支持 `Ctrl+K` 呼出与折叠胶囊）：提示「需要更改什么？」，实时感知源码选中行范围与光标行号，点击「安排智能体更改」流式调用 `/api/agent/source-edit`，默认**直接写入源码并立即驱动右侧实时渲染同步更新**，同时弹出「保留 / 一键撤销 / 改动详情 Diff」确认浮条并维护多步撤销栈。 |
 | `frontend/src/components/MathTex.tsx` | 学术排版与聊天渲染核心：① `normalizeTexForKatex()` 自动修复裸上下标 `^\circ`、`~^\circ`、`\bm`、`align` 等防止公式乱码；② `TypesetParagraph` 支持摘要、嵌套花括号 `tabular` 三线表、Word Markdown 表格、列表、LaTeX/Word 插图（支持点击全屏放大 `FigureLightbox`）、`\ref`/`\eqref`/`\cite` 真实编号解析；③ `ChatMarkdown` 聊天富文本与带一键复制的代码块。 |
 | `frontend/src/components/DiagramStudio.tsx` | **顶刊流程图交互画布**（下一阶段重点打磨对象）：前端实时复刻与后端 1:1 一致的 `computeRoutedEdges` 与 `NodeGlyph`；支持拖拽移动/缩放模块与分组、自定义主色/强调色取色器、4 种框内配图方式（13 种 2.5D 图标 / LaTeX 工作区图片 / 本地上传 / AI 生成）、已保存流程图切换与自动持久化、导出 `.pptx` / `.svg` / `.pdf` / `600 DPI .png`。 |
 | `frontend/src/components/DataTableStudio.tsx` | 智能数据绘图（Matplotlib 600 DPI）与顶刊/Word 三线表工作台。 |
@@ -111,12 +113,17 @@
 - `POST /api/manuscript/import-file` -> 导入 `.pdf` / `.docx` / `.tex` / `.md` / `.txt`（`.pdf` 持久化并返回 `pdf_doc_id`；`.docx` 持久化原版 `source.docx` + `source_map.json` + 内嵌图片与 OMML 公式并返回 `doc_id`；`.tex` / `.md` / `.txt` 记录原换行与 BOM 并返回 `doc_id`/`preamble`/`postamble`）
 - `POST /api/manuscript/import-arxiv` -> 通过 arXiv ID 抓取 LaTeXML 论文与公式
 - `POST /api/manuscript/export-docx` -> 原格式无损导出 Word `.docx`（带 `doc_id` 时在原版 `source.docx` 上原位打补丁，支持原生 `<w:ins>/<w:del>` 修订版与洁净版，RFC 5987 中文文件名）
+- `POST /api/manuscript/export-pdf` -> **PDF 进 → 原排版 PDF 出**（带 `doc_id` 时未改动返回 100% 字节级一致原版 `source.pdf`，有润色或视觉微调时仅原位矢量修补改动区域，完整保留原双栏/插图/公式/书签，RFC 5987 中文文件名）
 - `POST /api/manuscript/export-latex` -> 原格式无损导出 `.tex`（接收 `preamble`/`postamble`/`source_type`/`doc_id`/`source_filename`，恢复原 CRLF/BOM，不重复 `\begin{document}`/`\maketitle`）
 - `POST /api/manuscript/export-text` -> 原格式无损导出 `.md` / `.txt`（恢复原换行与 BOM、原扩展名与中文文件名）
 - `POST /api/manuscript/outline` / `glossary` / `corpus` / `typography` -> 大纲提取、术语提取、母语语料检索、格式安全标点清理
 - `GET /api/doc-assets/{doc_id}/{subpath:path}` -> 读取持久化文档资源（如 `.docx` 提取的 `media/fig_1.png`）
 - `GET /api/pdf-reader/info` -> 获取原版 PDF 或 LaTeX `compiled_pdf` 的页数、尺寸与书签目录（参数：`doc_id` 或 `workspace_root` + `rel`）
 - `GET /api/pdf-reader/page` -> PyMuPDF 实时渲染指定页高清 PNG（参数：`page`, `dpi`, `doc_id` 或 `workspace_root` + `rel`）
+- `POST /api/pdf-reader/blocks` -> 获取指定页可点选微调的 PDF 文本块精确坐标、字体样式及已同步润色/微调状态
+- `POST /api/pdf-reader/preview-page` -> 实时渲染单页原位修补后的高清 PNG（供 PDF 微调模式 1:1 所见即所得预览）
+- `POST /api/word-reader/info` -> 生成/加载整体 Word 精读分页信息（主引擎 Word/WPS/LibreOffice 静默转带目录分页 PDF，兜底 OOXML 几何分页模型）
+- `GET /api/word-reader/page` -> 按页渲染 Word 精读高清 PNG（参数：`doc_id`, `preview_key`, `page`, `dpi`）
 - `POST /api/workspace/open-folder` / `import-zip` / `import-files` -> 挂载本机 LaTeX 文件夹或压缩包（自动返回 `compiled_pdf`、`postamble` 与全部 `.tex`/`.bib`/`figures`）
 - `POST /api/workspace/activate` -> 切换当前活跃的 LaTeX 工作区根目录
 - `GET /api/workspace/full-preview` -> 递归展开主 `.tex` 的全部 `\input` / `\include` 子文件并返回完整正文、作者、`postamble` 与 `compiled_pdf`
@@ -136,9 +143,10 @@
 ### 3.4 智能体流式对话与科研专业工具室
 - `POST /api/chat/stream` -> **主多模态 Omni-Agent SSE 流**（事件类型：`thinking`、`token`、`tool_start`、`tool_result`、`ui_action`、`need_api_key`、`error`、`done`）
 - `POST /api/agent/stream` -> 单项学术润色/双步翻译/审稿 SSE 流
+- `POST /api/agent/source-edit` -> **源码悬浮对话条精准改稿 SSE 流**（选区替换或全稿外科手术式补丁，严格按 `source_type` 锁格式）
 - `GET /api/glossary` / `POST /api/glossary` / `POST /api/glossary/delete` -> 多模态术语库管理
 - `POST /api/search/web` / `POST /api/search/term` -> 联网学术检索与生词地道译法查证
-- `POST /api/formula/analyze` / `POST /api/formula/rebuild` -> 公式解析与重排同步引用
+- `POST /api/formula/analyze` / `POST /api/formula/advise` / `POST /api/formula/apply` / `POST /api/formula/rebuild` -> 全文公式结构与符号一致性体检、**基于 3,000 篇顶会语料的全文公式布局顾问 SSE 流**、跨格式公式建议精准导入（含多文件 LaTeX 子文件写回与 PDF 可视化公式补丁）、公式重排与引用同步
 - `POST /api/charts/analyze` / `render` / `export` & `POST /api/tables/generate` / `export-docx` -> 智能数据绘图与三线表
 - `POST /api/diagrams/render` / `export-pptx` / `export-pdf` / `export-png` / `generate-stream` / `ai-asset` -> 顶刊流程图渲染、多智能体流式绘制与 1:1 PPTX 导出
 - `POST /api/patcher/inspect` / `patch-svg` / `patch-raster` -> 安全改图文字
@@ -167,7 +175,8 @@
 5. **论文导入-处理-导出全链路原格式无损保持 (`doc_io.py` + `tex_workspace.py` + `academic_engine.py` + `formula_studio.py` + `App.tsx`)**：
    - **Word (`.docx`)**：导入时必须原样留存 `local_data/doc_assets/<doc_id>/source.docx` 与 `source_map.json`；导出时未改动必须 100% 字节级一致，有改动必须在原 `source.docx` 上做 Run 级原位 XML 补丁（严禁重建空白 `Document()` 覆盖页边距/分栏 `<w:sectPr>`/页眉页脚/字体色号/插图/表格边框底纹/Word 引用域/超链接/书签/未改 OMML 公式；在遍历 `python-docx` 合并单元格时必须用 `cell._tc in seen_tcs` 而非 `id(cell._tc)`，防止 `lxml` 代理回收复用导致跳行）。
    - **LaTeX (`.tex` 与工作区文件夹)**：必须以 `split_tex_document_lossless()` 保持 `preamble + body + postamble == raw`，忽略 `%` 注释行，恢复原 CRLF/LF 与 UTF-8 BOM；严禁重复注入 `\begin{document}` / `\maketitle` 或给 `.tex` 子文件套假 `\documentclass`。
-   - **处理链路防漂移**：`clean_typography()` 严禁破坏图片占位/表格/标题/`%` 注释/行首缩进/CRLF；`formula_studio.py` 严禁丢失章节 `\label{}` 或把 Word `$$...$$` 改成 `\begin{equation}`；LLM 润色/翻译必须按 `source_type` 锁定原始标记格式。
+   - **PDF (`.pdf`)**：**严格 PDF 进 → 原排版 PDF 出**。导入时留存原版 `source.pdf` + 双栏阅读顺序映射 `pdf_map.json`；未改动返回 100% 字节级一致原件；用户主动采纳逐句润色或在 `PdfPaperReader`「PDF 原位微调」中改动时，仅对修改块执行不伤图片/矢量线的 `apply_redactions` + `insert_htmlbox` 矢量回填，未改页与图/表/书签零改动。
+   - **处理链路防漂移**：`clean_typography()` 严禁破坏图片占位/表格/标题/`%` 注释/行首缩进/CRLF；`formula_studio.py` 严禁丢失章节 `\label{}` 或把 Word `$$...$$` 改成 `\begin{equation}`；LLM 润色/翻译必须按 `source_type` 锁定原始标记格式，英文润色仅逐句推送待确认卡片，绝不未经用户点击私自篡改正文。
 
 ---
 

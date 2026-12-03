@@ -12,10 +12,15 @@ from __future__ import annotations
 import copy
 import difflib
 import hashlib
+import html as _html
 import io
 import json
 import mimetypes
+import os
 import re
+import shutil
+import subprocess
+import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +38,7 @@ from backend.config import DATA_DIR
 DOC_ASSETS_DIR = DATA_DIR / "doc_assets"
 DOC_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 _PDF_PAGE_CACHE: OrderedDict[tuple[str, int, int, int], bytes] = OrderedDict()
+_WORD_COM_LOCK = threading.Lock()
 
 ARXIV_RE = re.compile(r"^(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)$", re.I)
 
@@ -625,8 +631,270 @@ def import_tex_bytes(filename: str, data: bytes) -> dict[str, Any]:
     }
 
 
+def _infer_pdf_font_family(font_name: str, sample_text: str = "") -> str:
+    low = (font_name or "").lower()
+    if any(k in low for k in ("courier", "consolas", "mono", "cmtt", "inconsolata", "menlo", "fira")):
+        return "mono"
+    if any(k in low for k in ("simsun", "nsimsun", "song", "simhei", "yahei", "msyh", "kaiti", "fangsong", "noto", "pingfang", "sourcehan", "cjk", "stsong")):
+        return "cjk"
+    if any(k in low for k in ("arial", "helvetica", "calibri", "sans", "cmss", "inter", "roboto", "segoe", "verdana", "tahoma", "nimbus")):
+        return "sans"
+    if re.search(r"[\u4e00-\u9fff]", sample_text or ""):
+        return "cjk"
+    return "serif"
+
+
+def _int_color_to_hex(color_int: int) -> str:
+    c = int(color_int or 0) & 0xFFFFFF
+    return f"#{c:06X}"
+
+
+def _hex_to_rgb_unit(hex_color: str) -> tuple[float, float, float] | None:
+    s = (hex_color or "").strip().lower()
+    if s in ("transparent", "none", ""):
+        return None
+    hx = s.lstrip("#")
+    if len(hx) != 6:
+        return (1.0, 1.0, 1.0)
+    try:
+        return (int(hx[0:2], 16) / 255.0, int(hx[2:4], 16) / 255.0, int(hx[4:6], 16) / 255.0)
+    except Exception:
+        return (1.0, 1.0, 1.0)
+
+
+def _sample_pdf_block_bg(pix: Any, page_w: float, page_h: float, bbox: list[float]) -> str:
+    """Sample background color right around a block's corners from a low-res page pixmap."""
+    try:
+        sx = pix.width / max(1.0, page_w)
+        sy = pix.height / max(1.0, page_h)
+        x0, y0, x1, y1 = bbox
+        pts = [
+            (max(0, min(pix.width - 1, int((x0 - 1) * sx))), max(0, min(pix.height - 1, int((y0 - 1) * sy)))),
+            (max(0, min(pix.width - 1, int((x1 + 1) * sx))), max(0, min(pix.height - 1, int((y0 - 1) * sy)))),
+            (max(0, min(pix.width - 1, int((x0 - 1) * sx))), max(0, min(pix.height - 1, int((y1 + 1) * sy)))),
+            (max(0, min(pix.width - 1, int((x1 + 1) * sx))), max(0, min(pix.height - 1, int((y1 + 1) * sy)))),
+        ]
+        samples = [pix.pixel(px, py)[:3] for px, py in pts]
+        # Pick brightest sample (avoids hitting a glyph pixel or border rule)
+        r, g, b = max(samples, key=lambda rgb: rgb[0] + rgb[1] + rgb[2])
+        if r >= 246 and g >= 246 and b >= 246:
+            return "#FFFFFF"
+        return f"#{r:02X}{g:02X}{b:02X}"
+    except Exception:
+        return "#FFFFFF"
+
+
+def _sort_pdf_page_blocks_reading_order(blocks: list[dict[str, Any]], page_w: float) -> list[dict[str, Any]]:
+    """Column-aware reading order: keeps full-width headers/abstracts in place, reads left column top-to-bottom
+    then right column top-to-bottom on two-column academic papers."""
+    if len(blocks) <= 2:
+        return sorted(blocks, key=lambda b: (round(b["bbox"][1] / 6), b["bbox"][0]))
+    mid = page_w * 0.5
+    left = [b for b in blocks if b["bbox"][2] <= mid + page_w * 0.04]
+    right = [b for b in blocks if b["bbox"][0] >= mid - page_w * 0.04]
+    full = [b for b in blocks if b not in left and b not in right]
+    if len(left) >= 1 and len(right) >= 1 and (len(left) + len(right)) >= 3:
+        full.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+        left.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+        right.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+        # Split into vertical bands bounded by full-width elements (e.g. Title/Abstract/Full-width figure)
+        ordered: list[dict[str, Any]] = []
+        used_l: set[int] = set()
+        used_r: set[int] = set()
+        prev_y = -1e9
+        for fb in full:
+            fy = fb["bbox"][1]
+            band_l = [b for i, b in enumerate(left) if i not in used_l and prev_y <= b["bbox"][1] < fy]
+            band_r = [b for i, b in enumerate(right) if i not in used_r and prev_y <= b["bbox"][1] < fy]
+            for b in band_l:
+                used_l.add(left.index(b))
+            for b in band_r:
+                used_r.add(right.index(b))
+            ordered.extend(band_l)
+            ordered.extend(band_r)
+            ordered.append(fb)
+            prev_y = fb["bbox"][3]
+        ordered.extend(b for i, b in enumerate(left) if i not in used_l)
+        ordered.extend(b for i, b in enumerate(right) if i not in used_r)
+        return ordered
+    return sorted(blocks, key=lambda b: (round(b["bbox"][1] / 6), b["bbox"][0]))
+
+
+def _extract_pdf_map(doc: Any, filename: str) -> dict[str, Any]:
+    """Extract rich column-ordered PDF blocks + exact visual typography for lossless in-place PDF patching."""
+    all_blocks: list[dict[str, Any]] = []
+    sec_re = re.compile(r"^(?:Abstract|\d+\.?\s+[A-Z][A-Za-z0-9\s\-:]{2,60}|[IVX]+\.\s+[A-Z\s\-]{3,60})$")
+    blk_seq = 0
+
+    for p_idx, page in enumerate(doc):
+        pw = float(page.rect.width)
+        ph = float(page.rect.height)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(0.5, 0.5), alpha=False)
+        pdict = page.get_text("dict")
+        page_blocks: list[dict[str, Any]] = []
+
+        for b in pdict.get("blocks") or []:
+            if b.get("type") != 0:
+                continue
+            lines = b.get("lines") or []
+            if not lines:
+                continue
+            raw_lines: list[str] = []
+            span_weights: list[tuple[int, str, float, bool, bool, int]] = []
+            line_boxes: list[tuple[float, float, float, float]] = []
+
+            for ln in lines:
+                lb = ln.get("bbox")
+                if lb and len(lb) == 4:
+                    line_boxes.append((float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3])))
+                ln_parts: list[str] = []
+                for sp in ln.get("spans") or []:
+                    stxt = (sp.get("text") or "").replace("\xa0", " ").replace("\xad", "")
+                    if not stxt:
+                        continue
+                    ln_parts.append(stxt)
+                    w = len(stxt.strip())
+                    if w > 0:
+                        flags = int(sp.get("flags") or 0)
+                        fname = str(sp.get("font") or "")
+                        is_b = bool(flags & 16) or any(k in fname.lower() for k in ("bold", "bx", "black", "heavy", "demi"))
+                        is_i = bool(flags & 2) or any(k in fname.lower() for k in ("italic", "oblique", "slanted", "ti"))
+                        span_weights.append((w, fname, float(sp.get("size") or 10.0), is_b, is_i, int(sp.get("color") or 0)))
+                ln_joined = "".join(ln_parts).strip()
+                if ln_joined:
+                    raw_lines.append(ln_joined)
+
+            if not raw_lines:
+                continue
+            joined = "\n".join(raw_lines)
+            clean_txt = re.sub(r"-\n(\w)", r"\1", joined).replace("\n", " ").strip()
+            clean_txt = re.sub(r"\s+", " ", clean_txt)
+            if not clean_txt:
+                continue
+
+            # Compute dominant visual typography weighted by character count
+            if span_weights:
+                font_totals: dict[tuple[str, float, bool, bool, int], int] = {}
+                for w, fn, sz, is_b, is_i, col in span_weights:
+                    key = (fn, round(sz * 2) / 2.0, is_b, is_i, col)
+                    font_totals[key] = font_totals.get(key, 0) + w
+                dom_fn, dom_sz, dom_b, dom_i, dom_col = max(font_totals.items(), key=lambda kv: kv[1])[0]
+            else:
+                dom_fn, dom_sz, dom_b, dom_i, dom_col = "Times", 10.0, False, False, 0
+
+            bb = [round(float(v), 2) for v in b["bbox"]]
+            # Measure line-height ratio from consecutive line tops
+            lh = 1.22
+            if len(line_boxes) >= 2:
+                deltas = [line_boxes[i + 1][1] - line_boxes[i][1] for i in range(len(line_boxes) - 1) if line_boxes[i + 1][1] > line_boxes[i][1] + 2.0]
+                if deltas:
+                    avg_d = sum(deltas) / len(deltas)
+                    lh = round(max(1.04, min(1.75, avg_d / max(5.0, dom_sz))), 2)
+
+            # Detect first-line indent and text alignment
+            blk_w = max(1.0, bb[2] - bb[0])
+            indent = 0.0
+            if len(line_boxes) >= 2:
+                d_x0 = line_boxes[0][0] - bb[0]
+                if 4.0 <= d_x0 <= blk_w * 0.28:
+                    indent = round(d_x0, 1)
+
+            align = "left"
+            if len(line_boxes) >= 3:
+                full_right = sum(1 for lb in line_boxes[:-1] if abs(lb[2] - bb[2]) <= 6.5)
+                if full_right >= max(2, len(line_boxes) - 2):
+                    align = "justify"
+            if align == "left" and len(line_boxes) <= 3:
+                blk_mid = (bb[0] + bb[2]) * 0.5
+                if abs(blk_mid - pw * 0.5) <= 14.0 and blk_w < pw * 0.78:
+                    align = "center"
+
+            bg_hex = _sample_pdf_block_bg(pix, pw, ph, bb)
+            page_blocks.append({
+                "id": "",
+                "page": p_idx + 1,
+                "bbox": bb,
+                "page_width": round(pw, 1),
+                "page_height": round(ph, 1),
+                "text": clean_txt,
+                "font_name": dom_fn,
+                "font_family": _infer_pdf_font_family(dom_fn, clean_txt),
+                "font_size": round(dom_sz, 1),
+                "bold": dom_b,
+                "italic": dom_i,
+                "color": _int_color_to_hex(dom_col),
+                "line_height": lh,
+                "align": align,
+                "first_line_indent": indent,
+                "bg_color": bg_hex,
+            })
+
+        ordered = _sort_pdf_page_blocks_reading_order(page_blocks, pw)
+        for ob in ordered:
+            ob["id"] = f"pb-{blk_seq}"
+            blk_seq += 1
+            all_blocks.append(ob)
+
+    # Identify title & prose content blocks cleanly
+    long_blocks = [b for b in all_blocks if len(b["text"]) >= 15]
+    meta_title = (doc.metadata or {}).get("title") or ""
+    title = meta_title.strip() if len(meta_title.strip()) >= 6 else (long_blocks[0]["text"][:140] if long_blocks else Path(filename).stem)
+
+    content_blocks: list[dict[str, Any]] = []
+    out_md: list[str] = []
+    skip_first = long_blocks[0]["id"] if (long_blocks and len(meta_title.strip()) < 6) else None
+    for b in long_blocks:
+        if b["id"] == skip_first:
+            continue
+        t = b["text"]
+        is_h = bool(sec_re.match(t) and len(t) < 80)
+        md_t = f"## {t}" if is_h else t
+        out_md.append(md_t)
+        content_blocks.append({
+            "block_id": b["id"],
+            "page": b["page"],
+            "bbox": b["bbox"],
+            "is_heading": is_h,
+            "text": md_t,
+            "raw_text": t,
+        })
+
+    orig_content = "\n\n".join(out_md)
+    return {
+        "version": 1,
+        "filename": filename,
+        "orig_title": title,
+        "orig_content": orig_content,
+        "page_count": len(doc),
+        "all_blocks": all_blocks,
+        "content_blocks": content_blocks,
+    }
+
+
+def _load_or_build_pdf_map(doc_id: str) -> tuple[Path, dict[str, Any]]:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", doc_id or "")
+    asset_dir = DOC_ASSETS_DIR / safe_id
+    src_pdf = asset_dir / "source.pdf"
+    if not src_pdf.exists():
+        raise FileNotFoundError(f"原始 PDF 文件不存在：{doc_id}")
+    map_path = asset_dir / "pdf_map.json"
+    if map_path.exists():
+        try:
+            data = json.loads(map_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("all_blocks"), list):
+                return src_pdf, data
+        except Exception:
+            pass
+    doc = pymupdf.open(str(src_pdf))
+    pdf_map = _extract_pdf_map(doc, src_pdf.name)
+    doc.close()
+    map_path.write_text(json.dumps(pdf_map, ensure_ascii=False, indent=2), encoding="utf-8")
+    return src_pdf, pdf_map
+
+
 def import_pdf_bytes(filename: str, data: bytes) -> dict[str, Any]:
-    """Import a PDF paper: persist original PDF for pixel-perfect Reader + extract text for AI chat/analysis."""
+    """Import a PDF paper: persist untouched original `source.pdf` + rich `pdf_map.json` for pixel-perfect
+    Reader, direct PDF visual micro-editing, and lossless in-place PDF export."""
     doc_id = f"pdf-{hashlib.sha1(data).hexdigest()[:10]}"
     asset_dir = DOC_ASSETS_DIR / doc_id
     asset_dir.mkdir(parents=True, exist_ok=True)
@@ -635,36 +903,431 @@ def import_pdf_bytes(filename: str, data: bytes) -> dict[str, Any]:
         pdf_path.write_bytes(data)
 
     doc = pymupdf.open(stream=data, filetype="pdf")
-    page_count = len(doc)
-    full: list[str] = []
-    for page in doc:
-        blocks = page.get_text("blocks")
-        blocks.sort(key=lambda b: (round(b[1] / 15), b[0]))
-        for b in blocks:
-            txt = re.sub(r"-\n(\w)", r"\1", b[4]).replace("\n", " ").strip()
-            txt = re.sub(r"\s+", " ", txt)
-            if len(txt) >= 15:
-                full.append(txt)
-    meta_title = (doc.metadata or {}).get("title") or ""
-    title = meta_title.strip() if len(meta_title.strip()) >= 6 else (full[0][:140] if full else Path(filename).stem)
-    sec_re = re.compile(r"^(?:Abstract|\d+\.?\s+[A-Z][A-Za-z0-9\s\-:]{2,60}|[IVX]+\.\s+[A-Z\s\-]{3,60})$")
-    out_blocks: list[str] = []
-    for p in full[1:]:
-        if sec_re.match(p) and len(p) < 80:
-            out_blocks.append(f"## {p}")
-        else:
-            out_blocks.append(p)
-    content = "\n\n".join(out_blocks)
+    pdf_map = _extract_pdf_map(doc, filename)
     doc.close()
+    (asset_dir / "pdf_map.json").write_text(json.dumps(pdf_map, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    content = pdf_map["orig_content"]
     return {
-        "title": title,
+        "title": pdf_map["orig_title"],
         "source_type": "pdf",
         "filename": filename,
+        "doc_id": doc_id,
         "pdf_doc_id": doc_id,
-        "pdf_page_count": page_count,
+        "pdf_page_count": pdf_map["page_count"],
         "content": content,
         "outline": parse_outline(content, "markdown"),
     }
+
+
+def get_pdf_page_blocks(
+    pdf_path: Path,
+    page_num: int,
+    doc_id: str | None = None,
+    revised_text: str | None = None,
+    pdf_patches: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return all clickable/micro-editable text blocks on `page_num` with exact PDF point boxes,
+    typography, and any currently active polished text / visual micro-edit overrides."""
+    if doc_id:
+        _, pdf_map = _load_or_build_pdf_map(doc_id)
+        pg_blocks = [dict(b) for b in (pdf_map.get("all_blocks") or []) if int(b.get("page", 0)) == int(page_num)]
+        active_patches = _compute_pdf_patches(pdf_map, revised_text=revised_text, visual_patches=pdf_patches)
+        patch_by_bid = {p["block_id"]: p for p in active_patches if p.get("block_id") and int(p.get("page", 0)) == int(page_num)}
+        for blk in pg_blocks:
+            blk["orig_text"] = blk["text"]
+            blk["orig_bbox"] = list(blk["bbox"])
+            pt = patch_by_bid.get(blk["id"])
+            if pt:
+                blk["modified"] = True
+                blk["text"] = pt["text"]
+                blk["bbox"] = list(pt["bbox"])
+                for k in ("font_family", "font_size", "line_height", "bold", "italic", "color", "bg_color", "align", "first_line_indent"):
+                    blk[k] = pt[k]
+            else:
+                blk["modified"] = False
+        extra_boxes = [p for p in active_patches if not p.get("block_id") and int(p.get("page", 0)) == int(page_num)]
+        doc = pymupdf.open(str(pdf_path))
+        idx = max(0, min(len(doc) - 1, int(page_num) - 1))
+        pw, ph = round(float(doc[idx].rect.width), 1), round(float(doc[idx].rect.height), 1)
+        doc.close()
+        return {
+            "ok": True,
+            "page": int(page_num),
+            "page_width": pw,
+            "page_height": ph,
+            "blocks": pg_blocks,
+            "extra_boxes": extra_boxes,
+            "total_patch_count": len(active_patches),
+        }
+    doc = pymupdf.open(str(pdf_path))
+    pdf_map = _extract_pdf_map(doc, pdf_path.name)
+    idx = max(0, min(len(doc) - 1, int(page_num) - 1))
+    pw, ph = round(float(doc[idx].rect.width), 1), round(float(doc[idx].rect.height), 1)
+    doc.close()
+    pg_blocks = [b for b in (pdf_map.get("all_blocks") or []) if int(b.get("page", 0)) == int(page_num)]
+    return {"ok": True, "page": int(page_num), "page_width": pw, "page_height": ph, "blocks": pg_blocks, "extra_boxes": [], "total_patch_count": 0}
+
+
+def _pdf_font_archive_and_css(
+    font_family: str,
+    font_size: float,
+    line_height: float,
+    bold: bool,
+    italic: bool,
+    color: str,
+    align: str,
+    first_line_indent: float = 0.0,
+) -> tuple[Any, str]:
+    """Build PyMuPDF Archive + CSS loading real Windows academic fonts (Times New Roman / Arial / SimSun / Courier)."""
+    win_fonts = Path(r"C:\Windows\Fonts")
+    arch = pymupdf.Archive(str(win_fonts)) if win_fonts.is_dir() else None
+    face_rules: list[str] = []
+    if arch is not None:
+        font_specs = [
+            ("PHSerif", "times.ttf", "normal", "normal"),
+            ("PHSerif", "timesbd.ttf", "bold", "normal"),
+            ("PHSerif", "timesi.ttf", "normal", "italic"),
+            ("PHSerif", "timesbi.ttf", "bold", "italic"),
+            ("PHSans", "arial.ttf", "normal", "normal"),
+            ("PHSans", "arialbd.ttf", "bold", "normal"),
+            ("PHSans", "ariali.ttf", "normal", "italic"),
+            ("PHMono", "cour.ttf", "normal", "normal"),
+            ("PHMono", "courbd.ttf", "bold", "normal"),
+            ("PHCJK", "simsun.ttc", "normal", "normal"),
+            ("PHCJK", "msyh.ttc", "bold", "normal"),
+        ]
+        for fam, fname, fw, fs in font_specs:
+            if (win_fonts / fname).exists():
+                face_rules.append(f"@font-face {{ font-family: '{fam}'; src: url('{fname}'); font-weight: {fw}; font-style: {fs}; }}")
+
+    fam_stack = {
+        "serif": "'PHSerif', 'PHCJK', serif",
+        "sans": "'PHSans', 'PHCJK', sans-serif",
+        "mono": "'PHMono', 'PHCJK', monospace",
+        "cjk": "'PHCJK', 'PHSerif', serif",
+    }.get(font_family or "serif", "'PHSerif', 'PHCJK', serif")
+
+    safe_align = align if align in ("left", "center", "right", "justify") else "left"
+    safe_col = color if re.fullmatch(r"#[0-9A-Fa-f]{6}", color or "") else "#000000"
+    fw_css = "bold" if bold else "normal"
+    fs_css = "italic" if italic else "normal"
+    indent_css = f"text-indent: {max(0.0, float(first_line_indent)):.1f}pt;" if first_line_indent and first_line_indent > 0.5 else ""
+    css = "\n".join(face_rules) + (
+        f"\n* {{ margin: 0; padding: 0; font-family: {fam_stack}; font-size: {max(5.5, float(font_size)):.2f}pt; "
+        f"line-height: {max(1.0, min(2.2, float(line_height))):.2f}; font-weight: {fw_css}; font-style: {fs_css}; "
+        f"color: {safe_col}; text-align: {safe_align}; hyphens: none; {indent_css} }}"
+    )
+    return arch, css
+
+
+_LATEX_PDF_HTML_MAP = {
+    r"\alpha": "α", r"\beta": "β", r"\gamma": "γ", r"\delta": "δ", r"\epsilon": "ε", r"\varepsilon": "ε",
+    r"\zeta": "ζ", r"\eta": "η", r"\theta": "θ", r"\lambda": "λ", r"\mu": "μ", r"\nu": "ν", r"\xi": "ξ",
+    r"\pi": "π", r"\rho": "ρ", r"\sigma": "σ", r"\tau": "τ", r"\phi": "φ", r"\varphi": "φ", r"\chi": "χ",
+    r"\psi": "ψ", r"\omega": "ω", r"\Gamma": "Γ", r"\Delta": "Δ", r"\Theta": "Θ", r"\Lambda": "Λ",
+    r"\Sigma": "Σ", r"\Phi": "Φ", r"\Psi": "Ψ", r"\Omega": "Ω",
+    r"\sum": "∑", r"\prod": "∏", r"\int": "∫", r"\infty": "∞", r"\partial": "∂", r"\nabla": "∇",
+    r"\pm": "±", r"\times": "×", r"\cdot": "·", r"\le": "≤", r"\leq": "≤", r"\ge": "≥", r"\geq": "≥",
+    r"\ne": "≠", r"\neq": "≠", r"\approx": "≈", r"\in": "∈", r"\notin": "∉", r"\subset": "⊂",
+    r"\subseteq": "⊆", r"\cup": "∪", r"\cap": "∩", r"\to": "→", r"\rightarrow": "→", r"\Rightarrow": "⇒",
+    r"\leftrightarrow": "↔", r"\top": "⊤", r"\dots": "…", r"\ldots": "…", r"\cdots": "⋯", r"\quad": "  ",
+    r"\qquad": "    ", r"\,": " ", r"\;": " ", r"\left": "", r"\right": "", r"\|": "‖",
+}
+
+
+def _latex_math_to_clean_html(expr: str) -> str:
+    """Convert LaTeX math into crisp readable HTML+Unicode typography for vector PDF patch boxes."""
+    s = (expr or "").strip()
+    s = re.sub(r"\\begin\{(?:aligned|align|equation|split|gather)\*?\}|\\end\{(?:aligned|align|equation|split|gather)\*?\}", "", s)
+    s = re.sub(r"\\label\{[^}]*\}", "", s)
+    s = s.replace("&=", "=").replace("&", " ").replace(r"\\", "\n")
+    # Styled identifiers first so nested braces inside \frac{...}{...} unfold cleanly!
+    s = re.sub(r"\\(?:mathbf|boldsymbol|bm)\{([^{}]+)\}", r"@@B@@\1@@/B@@", s)
+    s = re.sub(r"\\(?:text|mathrm|operatorname|textrm)\{([^{}]+)\}", r"\1", s)
+    s = re.sub(r"\\(?:mathcal|mathbb)\{([^{}]+)\}", r"@@I@@\1@@/I@@", s)
+    # Convert \frac{a}{b} -> (a) / (b)
+    for _ in range(3):
+        s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / (\2)", s)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
+    for k, v in _LATEX_PDF_HTML_MAP.items():
+        s = re.sub(re.escape(k) + r"(?![A-Za-z])", v, s)
+    s = re.sub(r"\\[a-zA-Z]+", "", s)
+    s = _html.escape(s)
+    # Subscripts & superscripts
+    s = re.sub(r"\^\{([^{}]+)\}", r"<sup>\1</sup>", s)
+    s = re.sub(r"_\{([^{}]+)\}", r"<sub>\1</sub>", s)
+    s = re.sub(r"\^([A-Za-z0-9⊤])", r"<sup>\1</sup>", s)
+    s = re.sub(r"_([A-Za-z0-9])", r"<sub>\1</sub>", s)
+    s = s.replace("@@B@@", "<b>").replace("@@/B@@", "</b>").replace("@@I@@", "<i>").replace("@@/I@@", "</i>")
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+    return s.replace("\n", "<br/>")
+
+
+def _text_to_pdf_patch_html(text: str) -> str:
+    clean = re.sub(r"^#{1,4}\s+", "", (text or "").strip())
+    # Render embedded display & inline LaTeX math cleanly rather than printing raw backslashes
+    tokens: list[str] = []
+
+    def _stash(html_frag: str) -> str:
+        idx = len(tokens)
+        tokens.append(html_frag)
+        return f"@@PHMATH{idx}@@"
+
+    def _repl_disp(m: re.Match) -> str:
+        inner = m.group(1) or m.group(2) or ""
+        return _stash(f"<div style='text-align:center;margin:2pt 0;'><i>{_latex_math_to_clean_html(inner)}</i></div>")
+
+    def _repl_in(m: re.Match) -> str:
+        return _stash(f"<i>{_latex_math_to_clean_html(m.group(1))}</i>")
+
+    work = re.sub(r"\$\$([\s\S]+?)\$\$|\\begin\{(?:equation|align)\*?\}([\s\S]+?)\\end\{(?:equation|align)\*?\}", _repl_disp, clean)
+    work = re.sub(r"(?<!\$)\$([^$\n]+?)\$(?!\$)", _repl_in, work)
+
+    esc = _html.escape(work)
+    esc = re.sub(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*", r"<b><i>\1</i></b>", esc)
+    esc = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", esc)
+    esc = re.sub(r"\*(?=\S)(.+?)(?<=\S)\*", r"<i>\1</i>", esc)
+    esc = esc.replace("\n", "<br/>")
+    for idx, frag in enumerate(tokens):
+        esc = esc.replace(f"@@PHMATH{idx}@@", frag)
+    return f"<p>{esc}</p>"
+
+
+def _compute_pdf_patches(
+    pdf_map: dict[str, Any],
+    revised_text: str | None = None,
+    visual_patches: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Combine ONLY user-modified text blocks (from `revised_text` diff against `orig_content`)
+    and explicit visual micro-edits (`visual_patches`). Untouched blocks produce ZERO patches."""
+    all_by_id = {b["id"]: b for b in (pdf_map.get("all_blocks") or [])}
+    content_blocks: list[dict[str, Any]] = list(pdf_map.get("content_blocks") or [])
+    orig_content = str(pdf_map.get("orig_content") or "")
+
+    patches_by_block: dict[str, dict[str, Any]] = {}
+    extra_patches: list[dict[str, Any]] = []
+
+    # 1. Text-level edits (from sentence-by-sentence polish cards or editor)
+    if revised_text is not None:
+        rev_norm = revised_text.replace("\r\n", "\n").strip()
+        orig_norm = orig_content.replace("\r\n", "\n").strip()
+        if rev_norm != orig_norm and content_blocks:
+            orig_txts = [str(cb.get("text") or "") for cb in content_blocks]
+            rev_blocks = [b.strip() for b in re.split(r"\n[ \t]*\n+", rev_norm) if b.strip()] if rev_norm else []
+            sm = difflib.SequenceMatcher(None, orig_txts, rev_blocks, autojunk=False)
+
+            def _add_auto_patch(cb: dict[str, Any], new_md_txt: str) -> None:
+                bid = cb["block_id"]
+                meta = all_by_id.get(bid)
+                if not meta:
+                    return
+                new_clean = re.sub(r"^#{1,4}\s+", "", (new_md_txt or "").strip())
+                if new_clean == str(meta.get("text") or "").strip():
+                    return
+                patches_by_block[bid] = {
+                    "id": f"auto-{bid}",
+                    "block_id": bid,
+                    "page": meta["page"],
+                    "orig_bbox": list(meta["bbox"]),
+                    "bbox": list(meta["bbox"]),
+                    "text": new_clean,
+                    "font_family": meta.get("font_family", "serif"),
+                    "font_size": float(meta.get("font_size", 10.0)),
+                    "line_height": float(meta.get("line_height", 1.22)),
+                    "bold": bool(meta.get("bold", False)),
+                    "italic": bool(meta.get("italic", False)),
+                    "color": str(meta.get("color", "#000000")),
+                    "bg_color": str(meta.get("bg_color", "#FFFFFF")),
+                    "align": str(meta.get("align", "left")),
+                    "first_line_indent": float(meta.get("first_line_indent", 0.0)),
+                }
+
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag == "equal":
+                    continue
+                if tag == "delete":
+                    for oi in range(i1, i2):
+                        _add_auto_patch(content_blocks[oi], "")
+                elif tag == "replace":
+                    # Monotone 1-to-1 alignment inside modified chunk
+                    m_len = i2 - i1
+                    n_len = j2 - j1
+                    paired = min(m_len, n_len)
+                    for k in range(paired):
+                        _add_auto_patch(content_blocks[i1 + k], rev_blocks[j1 + k])
+                    for k in range(paired, m_len):
+                        _add_auto_patch(content_blocks[i1 + k], "")
+
+    # 2. Explicit visual micro-edits made directly on the PDF page override auto-patches
+    for vp in (visual_patches or []):
+        if not isinstance(vp, dict):
+            continue
+        bid = str(vp.get("block_id") or "").strip()
+        pg = int(vp.get("page") or 1)
+        bbox = vp.get("bbox")
+        if not (isinstance(bbox, list) and len(bbox) == 4):
+            continue
+        orig_bbox = vp.get("orig_bbox")
+        if orig_bbox is None and bid and bid in all_by_id:
+            orig_bbox = list(all_by_id[bid]["bbox"])
+        entry = {
+            "id": str(vp.get("id") or f"vp-{len(extra_patches) + 1}"),
+            "block_id": bid or None,
+            "page": pg,
+            "orig_bbox": [float(v) for v in orig_bbox] if (isinstance(orig_bbox, list) and len(orig_bbox) == 4) else None,
+            "bbox": [float(v) for v in bbox],
+            "text": str(vp.get("text") if vp.get("text") is not None else ""),
+            "font_family": str(vp.get("font_family") or "serif"),
+            "font_size": float(vp.get("font_size") or 10.0),
+            "line_height": float(vp.get("line_height") or 1.22),
+            "bold": bool(vp.get("bold", False)),
+            "italic": bool(vp.get("italic", False)),
+            "color": str(vp.get("color") or "#000000"),
+            "bg_color": str(vp.get("bg_color") if vp.get("bg_color") is not None else "#FFFFFF"),
+            "align": str(vp.get("align") or "left"),
+            "first_line_indent": float(vp.get("first_line_indent") or 0.0),
+        }
+        if bid:
+            patches_by_block[bid] = entry
+        else:
+            extra_patches.append(entry)
+
+    return list(patches_by_block.values()) + extra_patches
+
+
+def _apply_pdf_patches_to_page(page: Any, page_patches: list[dict[str, Any]]) -> None:
+    """Apply true vector PDF redactions (text-only, never erasing figures/lines!) + crisp vector htmlbox text."""
+    if not page_patches:
+        return
+    pw, ph = float(page.rect.width), float(page.rect.height)
+
+    # Step 1: Redact ONLY old overlapping text inside orig_bbox (keep images & vector line-art 100% untouched!)
+    has_redacts = False
+    for pt in page_patches:
+        ob = pt.get("orig_bbox")
+        if ob and len(ob) == 4:
+            r = pymupdf.Rect(
+                max(0.0, ob[0] - 0.5),
+                max(0.0, ob[1] - 0.5),
+                min(pw, ob[2] + 0.5),
+                min(ph, ob[3] + 0.8),
+            )
+            if r.width > 0.5 and r.height > 0.5:
+                bg_rgb = _hex_to_rgb_unit(str(pt.get("bg_color", "#FFFFFF")))
+                page.add_redact_annot(r, fill=bg_rgb if bg_rgb is not None else False)
+                has_redacts = True
+    if has_redacts:
+        page.apply_redactions(
+            images=pymupdf.PDF_REDACT_IMAGE_NONE,
+            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+        )
+
+    # Step 2: Insert crisp vector text into each target bbox with automatic overflow safeguard
+    for pt in page_patches:
+        txt = str(pt.get("text") or "").strip()
+        if not txt:
+            continue
+        tb = pt["bbox"]
+        rect = pymupdf.Rect(
+            max(0.0, tb[0]),
+            max(0.0, tb[1]),
+            min(pw, max(tb[0] + 12.0, tb[2] + 1.0)),
+            min(ph, max(tb[1] + 10.0, tb[3] + 2.0)),
+        )
+        # If this is a brand-new box (no orig_bbox) with opaque background, draw clean fill behind it
+        if not pt.get("orig_bbox"):
+            bg_rgb = _hex_to_rgb_unit(str(pt.get("bg_color", "transparent")))
+            if bg_rgb is not None:
+                page.draw_rect(rect, color=None, fill=bg_rgb)
+
+        req_fs = max(5.5, float(pt.get("font_size") or 10.0))
+        is_explicit_visual = not str(pt.get("id") or "").startswith("auto-")
+        arch, css = _pdf_font_archive_and_css(
+            font_family=str(pt.get("font_family") or "serif"),
+            font_size=req_fs,
+            line_height=float(pt.get("line_height") or 1.22),
+            bold=bool(pt.get("bold", False)),
+            italic=bool(pt.get("italic", False)),
+            color=str(pt.get("color") or "#000000"),
+            align=str(pt.get("align") or "left"),
+            first_line_indent=float(pt.get("first_line_indent") or 0.0),
+        )
+        html_str = _text_to_pdf_patch_html(txt)
+        if is_explicit_visual:
+            # Honor the user's explicit font_size without silently shrinking it back down!
+            spare, _scale = page.insert_htmlbox(rect, html_str, css=css, archive=arch, scale_low=1.0)
+            if spare < 0:
+                extra_h = max(48.0, rect.height * 1.5, req_fs * 4.2)
+                rect_exp = pymupdf.Rect(rect.x0, rect.y0, rect.x1, min(ph - 6.0, rect.y1 + extra_h))
+                spare, _scale = page.insert_htmlbox(rect_exp, html_str, css=css, archive=arch, scale_low=1.0)
+            if spare < 0:
+                rect_max = pymupdf.Rect(rect.x0, rect.y0, min(pw - 6.0, max(rect.x1, rect.x0 + 80.0)), ph - 6.0)
+                spare, _scale = page.insert_htmlbox(rect_max, html_str, css=css, archive=arch, scale_low=0.72)
+            if spare < 0:
+                rect_max = pymupdf.Rect(rect.x0, rect.y0, min(pw - 6.0, max(rect.x1, rect.x0 + 80.0)), ph - 6.0)
+                page.insert_htmlbox(rect_max, html_str, css=css, archive=arch, scale_low=0.5)
+        else:
+            spare, _scale = page.insert_htmlbox(rect, html_str, css=css, archive=arch, scale_low=1.0)
+            if spare < 0:
+                spare, _scale = page.insert_htmlbox(rect, html_str, css=css, archive=arch, scale_low=0.78)
+            if spare < 0:
+                extra_h = min(req_fs * 2.0, 24.0)
+                rect2 = pymupdf.Rect(rect.x0, rect.y0, rect.x1, min(ph - 4.0, rect.y1 + extra_h))
+                page.insert_htmlbox(rect2, html_str, css=css, archive=arch, scale_low=0.55)
+
+
+def export_pdf_bytes(
+    doc_id: str,
+    revised_text: str | None = None,
+    pdf_patches: list[dict[str, Any]] | None = None,
+) -> bytes:
+    """Lossless PDF-in -> PDF-out exporter:
+    - Zero user edits -> returns untouched original `source.pdf` 100% byte-for-byte identical.
+    - User edits (polish cards + direct PDF visual micro-edits) -> patches ONLY modified regions in-place
+      on `source.pdf`, keeping all untouched pages, two-column grids, figures, tables, formulas & bookmarks 100% intact.
+    """
+    src_pdf, pdf_map = _load_or_build_pdf_map(doc_id)
+    patches = _compute_pdf_patches(pdf_map, revised_text=revised_text, visual_patches=pdf_patches)
+    if not patches:
+        return src_pdf.read_bytes()
+
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for pt in patches:
+        by_page.setdefault(int(pt["page"]), []).append(pt)
+
+    doc = pymupdf.open(str(src_pdf))
+    for pnum, plist in by_page.items():
+        if 1 <= pnum <= len(doc):
+            _apply_pdf_patches_to_page(doc[pnum - 1], plist)
+    out = doc.tobytes(garbage=3, deflate=True)
+    doc.close()
+    return out
+
+
+def render_patched_pdf_page_png(
+    doc_id: str,
+    page_num: int,
+    dpi: int = 175,
+    revised_text: str | None = None,
+    pdf_patches: list[dict[str, Any]] | None = None,
+) -> bytes:
+    """Render a single page of a patched PDF at `dpi` PNG for instant 1:1 live preview during PDF micro-editing."""
+    src_pdf, pdf_map = _load_or_build_pdf_map(doc_id)
+    patches = _compute_pdf_patches(pdf_map, revised_text=revised_text, visual_patches=pdf_patches)
+    page_patches = [pt for pt in patches if int(pt["page"]) == int(page_num)]
+    if not page_patches:
+        return render_pdf_page_png(src_pdf, page_num=page_num, dpi=dpi)
+
+    dpi = max(96, min(280, int(dpi)))
+    doc = pymupdf.open(str(src_pdf))
+    idx = max(0, min(len(doc) - 1, int(page_num) - 1))
+    _apply_pdf_patches_to_page(doc[idx], page_patches)
+    zoom = dpi / 72.0
+    pix = doc[idx].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+    raw = pix.tobytes("png")
+    doc.close()
+    return raw
 
 
 def resolve_doc_asset_path(doc_id: str, subpath: str) -> Path:
@@ -721,6 +1384,336 @@ def render_pdf_page_png(pdf_path: Path, page_num: int, dpi: int = 170) -> bytes:
     while len(_PDF_PAGE_CACHE) > 28:
         _PDF_PAGE_CACHE.popitem(last=False)
     return raw
+
+
+def get_pdf_block_page_hints(doc_id: str) -> list[dict[str, Any]]:
+    """Return lightweight `(text, page)` hints from `pdf_map.json` so whole-paper formula suggestions jump to exact PDF pages."""
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", doc_id or "")
+    if not safe_id:
+        return []
+    map_path = DOC_ASSETS_DIR / safe_id / "pdf_map.json"
+    if not map_path.exists():
+        return []
+    try:
+        pmap = json.loads(map_path.read_text(encoding="utf-8"))
+        out: list[dict[str, Any]] = []
+        for b in pmap.get("all_blocks") or []:
+            txt = str(b.get("text") or "").strip()
+            pg = int(b.get("page") or 0)
+            if txt and pg >= 1:
+                out.append({"page": pg, "text": txt[:260]})
+        return out
+    except Exception:
+        return []
+
+
+# ---------- Whole-Document Faithful Word (.docx) Reader (Native Pagination + OOXML Fallback) ----------
+def _convert_docx_to_pdf_native(docx_path: Path, out_pdf_path: Path) -> str | None:
+    """Silently convert a `.docx` file to a paginated PDF using an isolated Word/WPS COM instance or LibreOffice.
+    Uses `DispatchEx` so any existing user Word windows are NEVER affected or closed.
+    """
+    src_abs = str(docx_path.resolve())
+    out_abs = str(out_pdf_path.resolve())
+    out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pdf = out_pdf_path.with_suffix(".tmp.pdf")
+    tmp_abs = str(tmp_pdf.resolve())
+
+    if os.name == "nt":
+        try:
+            import pythoncom  # type: ignore
+            import win32com.client  # type: ignore
+
+            with _WORD_COM_LOCK:
+                pythoncom.CoInitialize()
+                try:
+                    for prog_id, label in (
+                        ("Word.Application", "word_com"),
+                        ("KWPS.Application", "wps_com"),
+                        ("WPS.Application", "wps_com"),
+                    ):
+                        app_obj = None
+                        doc_obj = None
+                        try:
+                            app_obj = win32com.client.DispatchEx(prog_id)
+                            try:
+                                app_obj.Visible = False
+                            except Exception:
+                                pass
+                            try:
+                                app_obj.DisplayAlerts = 0
+                            except Exception:
+                                pass
+                            if prog_id == "Word.Application":
+                                doc_obj = app_obj.Documents.Open(
+                                    FileName=src_abs,
+                                    ConfirmConversions=False,
+                                    ReadOnly=True,
+                                    AddToRecentFiles=False,
+                                    Visible=False,
+                                )
+                                # 17 = wdExportFormatPDF, CreateBookmarks=1 (wdExportCreateHeadingBookmarks)
+                                doc_obj.ExportAsFixedFormat(
+                                    OutputFileName=tmp_abs,
+                                    ExportFormat=17,
+                                    OpenAfterExport=False,
+                                    OptimizeFor=0,
+                                    CreateBookmarks=1,
+                                )
+                            else:
+                                doc_obj = app_obj.Documents.Open(src_abs, False, True)
+                                doc_obj.ExportAsFixedFormat(tmp_abs, 17)
+                            if tmp_pdf.exists() and tmp_pdf.stat().st_size > 200:
+                                tmp_pdf.replace(out_pdf_path)
+                                return label
+                        except Exception:
+                            continue
+                        finally:
+                            if doc_obj is not None:
+                                try:
+                                    doc_obj.Close(SaveChanges=0)
+                                except Exception:
+                                    pass
+                            if app_obj is not None:
+                                try:
+                                    app_obj.Quit(SaveChanges=0)
+                                except Exception:
+                                    pass
+                finally:
+                    try:
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    # Cross-platform / No-MS-Office fallback: LibreOffice headless
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice and os.name == "nt":
+        for cand in (
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ):
+            if Path(cand).exists():
+                soffice = cand
+                break
+    if soffice:
+        try:
+            res = subprocess.run(
+                [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(out_pdf_path.parent), src_abs],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=45,
+                check=False,
+            )
+            generated = out_pdf_path.parent / (docx_path.stem + ".pdf")
+            if res.returncode == 0 and generated.exists() and generated.stat().st_size > 200:
+                if generated.resolve() != out_pdf_path.resolve():
+                    generated.replace(out_pdf_path)
+                return "libreoffice"
+        except Exception:
+            pass
+
+    if tmp_pdf.exists():
+        try:
+            tmp_pdf.unlink()
+        except Exception:
+            pass
+    return None
+
+
+def _extract_docx_ooxml_fallback(docx_path: Path, doc_id: str) -> dict[str, Any]:
+    """Zero-dependency Word document layout model when neither Office nor LibreOffice is installed."""
+    doc = Document(str(docx_path))
+    sec = doc.sections[0] if doc.sections else None
+    page_w_pt = round(float(sec.page_width.pt), 1) if (sec and sec.page_width) else 595.3
+    page_h_pt = round(float(sec.page_height.pt), 1) if (sec and sec.page_height) else 841.9
+    m_top = round(float(sec.top_margin.pt), 1) if (sec and sec.top_margin) else 72.0
+    m_bot = round(float(sec.bottom_margin.pt), 1) if (sec and sec.bottom_margin) else 72.0
+    m_left = round(float(sec.left_margin.pt), 1) if (sec and sec.left_margin) else 72.0
+    m_right = round(float(sec.right_margin.pt), 1) if (sec and sec.right_margin) else 72.0
+    cols_num = 1
+    try:
+        cols_el = sec._sectPr.find(f"{{{_W_NS}}}cols") if sec is not None else None
+        if cols_el is not None and cols_el.get(f"{{{_W_NS}}}num"):
+            cols_num = max(1, min(3, int(cols_el.get(f"{{{_W_NS}}}num"))))
+    except Exception:
+        cols_num = 1
+
+    rel_to_url: dict[str, str] = {}
+    media_dir = DOC_ASSETS_DIR / doc_id / "media"
+    img_idx = 0
+    for rid, rel in doc.part.rels.items():
+        if "image" in str(rel.reltype).lower():
+            ext = Path(str(rel.target_ref)).suffix.lower() or ".png"
+            if ext in (".emf", ".wmf"):
+                continue
+            img_idx += 1
+            fname = f"fig_{img_idx}{ext}"
+            if (media_dir / fname).exists():
+                rel_to_url[rid] = f"/api/doc-assets/{doc_id}/media/{fname}"
+
+    para_map = {p._p: p for p in doc.paragraphs}
+    table_map = {t._tbl: t for t in doc.tables}
+    blocks: list[dict[str, Any]] = []
+    headings: list[dict[str, Any]] = []
+    align_map = {0: "left", 1: "center", 2: "right", 3: "justify"}
+
+    for body_idx, child in enumerate(doc.element.body):
+        ctag = _local_tag(child)
+        if ctag == "p":
+            p = para_map.get(child)
+            style_name = p.style.name if (p and p.style) else ""
+            role, lvl = _detect_docx_heading_or_title(child, style_name)
+            txt, inline_imgs, _, _ = _extract_docx_paragraph(child, rel_to_url, is_heading=(role in ("title", "heading")))
+            # Check explicit page break inside runs
+            has_page_break = any(
+                br.get(f"{{{_W_NS}}}type") == "page" for br in child.findall(f".//{{{_W_NS}}}br")
+            )
+            if has_page_break:
+                blocks.append({"id": f"wb-pb-{body_idx}", "kind": "page_break"})
+            for u in inline_imgs:
+                blocks.append({"id": f"wb-img-{body_idx}-{len(blocks)}", "kind": "image", "url": u})
+            if not txt:
+                continue
+            al = "left"
+            try:
+                if p is not None and p.alignment is not None:
+                    al = align_map.get(int(p.alignment), "left")
+            except Exception:
+                pass
+            blk_id = f"wb-{body_idx}"
+            if role == "title":
+                blocks.append({"id": blk_id, "kind": "title", "text": re.sub(r"\*+", "", txt).strip(), "align": al or "center"})
+            elif role == "heading":
+                clean_h = re.sub(r"\*+", "", txt).strip()
+                blocks.append({"id": blk_id, "kind": "heading", "level": lvl, "text": clean_h, "align": al})
+                headings.append({"id": blk_id, "level": lvl, "title": clean_h})
+            else:
+                blocks.append({"id": blk_id, "kind": "paragraph", "text": txt, "align": al})
+        elif ctag == "tbl":
+            tbl = table_map.get(child)
+            if not tbl:
+                continue
+            rows = [[re.sub(r"\s*\n+\s*", " ", cell.text.strip()) for cell in row.cells] for row in tbl.rows]
+            if rows:
+                blocks.append({"id": f"wb-tbl-{body_idx}", "kind": "table", "rows": rows})
+
+    return {
+        "ok": True,
+        "mode": "ooxml_fallback",
+        "file_path": str(docx_path),
+        "page_setup": {
+            "width_pt": page_w_pt,
+            "height_pt": page_h_pt,
+            "margin_top": m_top,
+            "margin_bottom": m_bot,
+            "margin_left": m_left,
+            "margin_right": m_right,
+            "columns": cols_num,
+        },
+        "blocks": blocks,
+        "headings": headings[:60],
+    }
+
+
+def get_word_reader_info(
+    doc_id: str,
+    title: str = "",
+    revised_text: str | None = None,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Build or load a cached whole-document faithful Word preview (native Word/WPS/LibreOffice PDF pages
+    when available, with automatic zero-dependency OOXML structured page fallback)."""
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", doc_id or "")
+    if not safe_id:
+        raise FileNotFoundError("未提供有效的 Word 文档标识")
+    asset_dir = DOC_ASSETS_DIR / safe_id
+    src_docx = asset_dir / "source.docx"
+    if not src_docx.exists():
+        raise FileNotFoundError(f"原版 Word 文件不存在：{safe_id}")
+
+    map_path = asset_dir / "source_map.json"
+    orig_content = ""
+    orig_title = title or src_docx.stem
+    if map_path.exists():
+        try:
+            sm = json.loads(map_path.read_text(encoding="utf-8"))
+            orig_content = str(sm.get("orig_content") or "")
+            if sm.get("orig_title"):
+                orig_title = str(sm["orig_title"])
+        except Exception:
+            pass
+
+    rev_norm = (revised_text or "").replace("\r\n", "\n").strip()
+    orig_norm = orig_content.replace("\r\n", "\n").strip()
+    has_changes = bool(revised_text is not None and orig_norm and rev_norm != orig_norm)
+
+    if not has_changes:
+        preview_key = "orig"
+        target_docx = src_docx
+    else:
+        sig = hashlib.sha1(f"{title}\n{rev_norm}".encode("utf-8", errors="ignore")).hexdigest()[:10]
+        preview_key = f"rev_{sig}"
+        target_docx = asset_dir / f"preview_{preview_key}.docx"
+        if force_refresh or not target_docx.exists():
+            patched_bytes = export_docx_bytes(
+                title=title or orig_title,
+                revised_text=revised_text or "",
+                track_changes=False,
+                doc_id=safe_id,
+            )
+            target_docx.write_bytes(patched_bytes)
+
+    preview_pdf = asset_dir / f"preview_{preview_key}.pdf"
+    converter_used = "cached"
+    if force_refresh or not preview_pdf.exists() or preview_pdf.stat().st_size < 200:
+        conv = _convert_docx_to_pdf_native(target_docx, preview_pdf)
+        if conv:
+            converter_used = conv
+            # Prune old revision preview caches (keep `orig` + latest 2)
+            try:
+                old_revs = sorted(
+                    [p for p in asset_dir.glob("preview_rev_*.pdf") if p != preview_pdf],
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for old_p in old_revs[2:]:
+                    old_p.unlink(missing_ok=True)
+                    old_p.with_suffix(".docx").unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    if preview_pdf.exists() and preview_pdf.stat().st_size >= 200:
+        info = get_pdf_reader_info(preview_pdf)
+        return {
+            **info,
+            "mode": "pdf_pages",
+            "title": title or orig_title or info.get("title") or src_docx.stem,
+            "preview_key": preview_key,
+            "converter": converter_used,
+            "has_changes": has_changes,
+            "file_path": str(src_docx),
+        }
+
+    # Zero-dependency fallback when neither Word/WPS nor LibreOffice is present
+    fb = _extract_docx_ooxml_fallback(target_docx, safe_id)
+    fb["title"] = title or orig_title or src_docx.stem
+    fb["preview_key"] = preview_key
+    fb["has_changes"] = has_changes
+    fb["file_path"] = str(src_docx)
+    return fb
+
+
+def render_word_preview_page_png(doc_id: str, preview_key: str = "orig", page_num: int = 1, dpi: int = 175) -> bytes:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", doc_id or "")
+    safe_key = re.sub(r"[^A-Za-z0-9_-]", "", preview_key or "orig") or "orig"
+    pdf_path = DOC_ASSETS_DIR / safe_id / f"preview_{safe_key}.pdf"
+    if not pdf_path.exists():
+        # Auto-generate original preview on demand
+        get_word_reader_info(safe_id)
+    if not pdf_path.exists():
+        raise FileNotFoundError("Word 分页预览尚未生成")
+    return render_pdf_page_png(pdf_path, page_num=page_num, dpi=dpi)
 
 
 def import_arxiv_paper(arxiv_id: str) -> dict[str, Any]:

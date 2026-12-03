@@ -165,6 +165,25 @@ export const api = {
     if (p.rel) qs.set('rel', p.rel);
     return req<any>(`/api/pdf-reader/info?${qs.toString()}`, undefined, 'GET');
   },
+  pdfReaderBlocks: (p: { doc_id: string; page: number; revised_text?: string; pdf_patches?: any[] }) =>
+    req<any>('/api/pdf-reader/blocks', p),
+  pdfPreviewPageBlob: async (p: {
+    doc_id: string;
+    page: number;
+    dpi?: number;
+    revised_text?: string;
+    pdf_patches?: any[];
+  }): Promise<Blob> => {
+    const res = await fetch('/api/pdf-reader/preview-page', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(p),
+    });
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    return res.blob();
+  },
+  wordReaderInfo: (p: { doc_id: string; title?: string; revised_text?: string; force_refresh?: boolean }) =>
+    req<any>('/api/word-reader/info', p),
 
   // Full App State Persistence (Projects + Diagrams + Sessions)
   loadAppState: () => req<any>('/api/state', undefined, 'GET'),
@@ -186,7 +205,15 @@ export const api = {
   updateRollback: () => req<any>('/api/update/rollback', {}),
   updateRestart: () => req<any>('/api/update/restart', {}),
 
-  formulaAnalyze: (text: string) => req<any>('/api/formula/analyze', { text }),
+  formulaAnalyze: (text: string, pdf_doc_id?: string) => req<any>('/api/formula/analyze', { text, pdf_doc_id }),
+  formulaApply: (p: {
+    content: string;
+    recommendation: any;
+    source_type?: string;
+    workspace_root?: string;
+    active_file?: string;
+    pdf_doc_id?: string;
+  }) => req<any>('/api/formula/apply', p),
   formulaRebuild: (blocks: any[], sync_refs = true, source_type = 'auto') =>
     req<any>('/api/formula/rebuild', { blocks, sync_refs, source_type }),
 
@@ -369,3 +396,30 @@ export const streamOmniChat = (
   onEvent: (evt: any) => void,
   signal?: AbortSignal,
 ) => readSse('/api/chat/stream', payload, onEvent, signal);
+
+export const streamFormulaAdvisor = (
+  payload: {
+    text: string;
+    venue?: string;
+    source_type?: string;
+    pdf_doc_id?: string;
+    instruction?: string;
+  },
+  onEvent: (evt: any) => void,
+  signal?: AbortSignal,
+) => readSse('/api/formula/advise', payload, onEvent, signal);
+
+export const streamSourceEditAgent = (
+  payload: {
+    content: string;
+    instruction: string;
+    source_type?: string;
+    venue?: string;
+    selected_text?: string;
+    selection_start?: number;
+    selection_end?: number;
+    cursor_line?: number;
+  },
+  onEvent: (evt: any) => void,
+  signal?: AbortSignal,
+) => readSse('/api/agent/source-edit', payload, onEvent, signal);

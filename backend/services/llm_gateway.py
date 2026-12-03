@@ -1143,3 +1143,270 @@ async def stream_academic_agent(
     if edits:
         yield {"type": "edits", "edits": edits}
     yield {"type": "done", "provider": prov["name"], "model": chosen_model}
+
+
+def _apply_surgical_source_edits(
+    content: str,
+    edits: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], int]:
+    """Apply surgical `original -> revised` edits cleanly onto source content, with normalized-whitespace fallback."""
+    updated = content
+    applied: list[dict[str, Any]] = []
+    missed = 0
+    for idx, ed in enumerate(edits, 1):
+        if not isinstance(ed, dict):
+            continue
+        orig = str(ed.get("original") or "")
+        rev = str(ed.get("revised") if ed.get("revised") is not None else orig)
+        if not orig.strip():
+            # Allow explicit insertion when `insert_after` is provided
+            anchor = str(ed.get("insert_after") or "").strip()
+            if anchor and anchor in updated and rev.strip():
+                pos = updated.find(anchor) + len(anchor)
+                updated = updated[:pos] + "\n\n" + rev.strip() + updated[pos:]
+                applied.append({
+                    "id": f"se-{idx}",
+                    "location": str(ed.get("location") or "插入位置"),
+                    "original": "",
+                    "revised": rev.strip(),
+                    "reason": str(ed.get("reason") or "按指令新增内容"),
+                })
+            else:
+                missed += 1
+            continue
+        if orig in updated:
+            updated = updated.replace(orig, rev, 1)
+            applied.append({
+                "id": f"se-{idx}",
+                "location": str(ed.get("location") or f"修改 #{idx}"),
+                "original": orig,
+                "revised": rev,
+                "reason": str(ed.get("reason") or ""),
+            })
+            continue
+        # Fallback: tolerate minor line-ending or trailing-space differences
+        orig_stripped = orig.strip()
+        if orig_stripped and orig_stripped in updated:
+            updated = updated.replace(orig_stripped, rev.strip(), 1)
+            applied.append({
+                "id": f"se-{idx}",
+                "location": str(ed.get("location") or f"修改 #{idx}"),
+                "original": orig_stripped,
+                "revised": rev.strip(),
+                "reason": str(ed.get("reason") or ""),
+            })
+            continue
+        # Regex whitespace-tolerant match for single-paragraph edits
+        esc_tokens = [re.escape(tok) for tok in orig_stripped.split()]
+        if len(esc_tokens) >= 4:
+            pat = re.compile(r"\s+".join(esc_tokens))
+            m = pat.search(updated)
+            if m:
+                matched_raw = m.group(0)
+                updated = updated[: m.start()] + rev.strip() + updated[m.end() :]
+                applied.append({
+                    "id": f"se-{idx}",
+                    "location": str(ed.get("location") or f"修改 #{idx}"),
+                    "original": matched_raw,
+                    "revised": rev.strip(),
+                    "reason": str(ed.get("reason") or ""),
+                })
+                continue
+        missed += 1
+    return updated, applied, missed
+
+
+async def stream_source_edit_agent(
+    content: str,
+    instruction: str,
+    source_type: str = "auto",
+    venue: str = "CVPR / ICCV",
+    selected_text: str = "",
+    selection_start: int | None = None,
+    selection_end: int | None = None,
+    cursor_line: int | None = None,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Surgical, format-locked Source Editor Agent powered by the floating command bar (`需要更改什么？`)."""
+    prov, chosen_model = resolve_role_provider("writing")
+    if not prov or not chosen_model or (not prov.get("api_key") and prov.get("region") != "local"):
+        yield {
+            "type": "need_api_key",
+            "message": "请先在「配置 API」中配置主力写作模型，即可在源码编辑区使用智能体改稿。",
+        }
+        return
+
+    inst = (instruction or "").strip()
+    if not inst:
+        yield {"type": "error", "message": "请输入需要更改的要求"}
+        return
+
+    src_kind = (source_type or "auto").lower()
+    if src_kind in ("latex", "tex", "latex_dir"):
+        format_lock = (
+            "FORMAT LOCK (LaTeX): 严格保持 LaTeX 语法（\\section, \\cite, \\eqref, \\label, \\begin{equation}/\\begin{align}）。"
+            "绝不注入 Markdown 标记（如 ## 或 **粗体**），严禁破坏 % 注释或已有 \\label{}。"
+        )
+    elif src_kind in ("docx", "word"):
+        format_lock = (
+            "FORMAT LOCK (Word .docx): 严格保持 Word/Markdown 格式（## 标题、**粗体**、$...$/$$...$$、![Figure](...) 图片占位与表格管道符）。"
+            "绝不注入 LaTeX 文档命令（如 \\section、\\textbf、\\begin{equation}），不要随意拆散或合并未要求修改的段落。"
+        )
+    else:
+        format_lock = (
+            "FORMAT LOCK: 严格延续原稿已有的语法格式（LaTeX 保持 LaTeX，Markdown 保持 Markdown），绝不混入异构标记，保持公式与引用键原样完整。"
+        )
+
+    has_valid_selection = (
+        bool(selected_text)
+        and selection_start is not None
+        and selection_end is not None
+        and 0 <= selection_start < selection_end <= len(content)
+        and content[selection_start:selection_end] == selected_text
+    )
+
+    # Optionally consult 3,000-paper corpus when instruction involves polishing / rewriting / phrasing / formula framing
+    corpus_note = ""
+    if re.search(r"润色|改写|地道|学术|英文|公式|polish|rewrite|formal|concise|equation", inst, re.I):
+        probe_src = selected_text if has_valid_selection else content[:1200]
+        try:
+            c_res = retrieve_native_examples(f"{inst} {probe_src[:300]}", group="native", k=4)
+            hits = c_res.get("results") or []
+            if hits:
+                corpus_note = "\n参考 3,000 篇顶会母语语料风格例句：\n" + "\n".join(
+                    f"- [{h.get('venue')} {h.get('year')}] {h.get('text', '')[:200]}" for h in hits[:4]
+                )
+        except Exception:
+            corpus_note = ""
+
+    yield {
+        "type": "tool_start",
+        "label": (
+            f"智能体 ({chosen_model}) 正在按要求修改选中区间…"
+            if has_valid_selection
+            else f"智能体 ({chosen_model}) 正在通读源码并定位修改区间…"
+        ),
+    }
+
+    if has_valid_selection:
+        assert selection_start is not None and selection_end is not None
+        before_ctx = content[max(0, selection_start - 900) : selection_start]
+        after_ctx = content[selection_end : min(len(content), selection_end + 900)]
+        system_prompt = (
+            "你是 PaperHarness 源码精准改稿智能体。用户已在论文源码中选中了一段文字，并给出了明确的修改指令。\n"
+            f"目标期刊/会议风格：{venue}。\n"
+            f"{format_lock}\n"
+            "要求：\n"
+            "1. 仅针对用户选中的文本生成替换结果 `replacement`，使其与前后文无缝衔接；\n"
+            "2. 除非用户要求，否则严禁改动未被要求修改的数据、引用键、公式符号和标签；\n"
+            "3. 严格只输出一个 ```json ... ``` 代码块：\n"
+            '```json\n{"summary": "一句话中文概括改动内容", "replacement": "替换选中区间的完整新文本", "reason": "简短改动说明"}\n```'
+        )
+        user_prompt = (
+            f"用户修改指令：{inst}\n"
+            f"{corpus_note}\n\n"
+            f"【选区前文参考】\n{before_ctx}\n\n"
+            f"【需要修改的选中文本（请完整替换此段）】\n{selected_text}\n\n"
+            f"【选区后文参考】\n{after_ctx}"
+        )
+    else:
+        cursor_hint = f"当前光标位于第 {cursor_line} 行附近。\n" if cursor_line else ""
+        # Budget guard for extremely long manuscripts
+        src_for_prompt = content if len(content) <= 28000 else (content[:22000] + "\n\n... (middle omitted) ...\n\n" + content[-5000:])
+        system_prompt = (
+            "你是 PaperHarness 源码精准改稿智能体。请根据用户的修改指令，在原论文源码上做最小必要的外科手术式修改（Surgical Edits）。\n"
+            f"目标期刊/会议风格：{venue}。\n"
+            f"{format_lock}\n"
+            "要求：\n"
+            "1. `original` 必须从原稿中**一字不差地精确复制**（包含原有 LaTeX/Markdown 符号与标点），且具有足够上下文以唯一匹配；\n"
+            "2. 如需新增一段内容，可将 `original` 留空并填写 `insert_after`（精确复制锚点段落末尾）与 `revised`（要新增的段落）；\n"
+            "3. 绝不改动用户未提及的章节、数字或引用键；\n"
+            "4. 严格只输出一个 ```json ... ``` 代码块：\n"
+            "```json\n"
+            '{"summary": "一句话中文概括本次修改", "edits": [{"location": "章节/定位", "original": "原稿精确片段", "revised": "修改后片段", "reason": "简短说明"}]}\n'
+            "```"
+        )
+        user_prompt = (
+            f"用户修改指令：{inst}\n"
+            f"{cursor_hint}"
+            f"{corpus_note}\n\n"
+            f"=== 当前论文源码 ===\n{src_for_prompt}"
+        )
+
+    raw_parts: list[str] = []
+    try:
+        async for ev in stream_multimodal_events(
+            prov,
+            chosen_model,
+            system_prompt,
+            [{"role": "user", "content": user_prompt}],
+            temperature=0.2,
+            enable_thinking=False,
+        ):
+            if ev.get("type") == "thinking":
+                yield {"type": "thinking", "text": ev.get("text", "")}
+            elif ev.get("type") == "text":
+                raw_parts.append(ev.get("text", ""))
+    except Exception as e:
+        yield {"type": "error", "message": f"智能体改稿调用失败：{e}"}
+        return
+
+    from backend.services.formula_studio import _extract_json_payload
+
+    parsed = _extract_json_payload("".join(raw_parts))
+    if not parsed:
+        yield {"type": "error", "message": "智能体返回格式解析失败，请换个说法重试。"}
+        return
+
+    if has_valid_selection:
+        assert selection_start is not None and selection_end is not None
+        replacement = parsed.get("replacement")
+        if not isinstance(replacement, str):
+            yield {"type": "error", "message": "智能体未返回有效的选区替换文本，请重试。"}
+            return
+        updated_content = content[:selection_start] + replacement + content[selection_end:]
+        summary = str(parsed.get("summary") or "已完成选中源码修改")
+        changes = [
+            {
+                "id": "se-sel-1",
+                "location": "选中源码区间",
+                "original": selected_text,
+                "revised": replacement,
+                "reason": str(parsed.get("reason") or summary),
+            }
+        ]
+        yield {
+            "type": "result",
+            "summary": summary,
+            "updated_content": updated_content,
+            "applied_count": 1,
+            "missed_count": 0,
+            "changes": changes,
+            "model": chosen_model,
+        }
+        yield {"type": "done"}
+        return
+
+    edits = parsed.get("edits") if isinstance(parsed.get("edits"), list) else []
+    if not edits:
+        yield {"type": "error", "message": str(parsed.get("summary") or "智能体未生成可应用的修改片段，请更具体地描述要改的位置。")}
+        return
+
+    updated_content, applied, missed = _apply_surgical_source_edits(content, edits)
+    if not applied:
+        yield {
+            "type": "error",
+            "message": "未能将智能体返回的片段精确匹配回原稿（建议先划选目标段落再发指令）。",
+        }
+        return
+
+    summary = str(parsed.get("summary") or f"已完成 {len(applied)} 处源码修改")
+    yield {
+        "type": "result",
+        "summary": summary,
+        "updated_content": updated_content,
+        "applied_count": len(applied),
+        "missed_count": missed,
+        "changes": applied,
+        "model": chosen_model,
+    }
+    yield {"type": "done"}
