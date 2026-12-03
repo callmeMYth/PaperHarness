@@ -99,6 +99,29 @@ export async function downloadBlob(url: string, body: unknown, fallback: string)
   return saveExportBlob(blob, headerName || fallback);
 }
 
+/** Export directly into the default `local_data/exports/` folder without popping a Save-As dialog. */
+export async function exportBlobToFolder(
+  url: string,
+  body: unknown,
+  filenameOverride: string,
+): Promise<{ saved: boolean; path: string; filename: string }> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  const blob = await res.blob();
+  const b64 = await blobToBase64(blob);
+  const srv = await req<{ ok: boolean; path: string; filename: string }>('/api/system/save-export', {
+    filename: filenameOverride,
+    data_b64: b64,
+  });
+  if (!srv?.ok || !srv.path) throw new Error('写入导出文件夹失败');
+  emitFileIo('export', srv.filename || filenameOverride, srv.path);
+  return { saved: true, path: srv.path, filename: srv.filename || filenameOverride };
+}
+
 export const api = {
   health: () => req<any>('/api/health', undefined, 'GET'),
   revealPath: (path: string) => {

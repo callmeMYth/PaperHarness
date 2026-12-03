@@ -6,6 +6,7 @@ import {
   BookMarked,
   BookOpen,
   Brain,
+  CheckCircle2,
   FileCode2,
   FileText,
   FileUp,
@@ -27,7 +28,7 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import { api, downloadBlob } from './api';
+import { api, downloadBlob, exportBlobToFolder } from './api';
 import { CitationStudio } from './components/CitationStudio';
 import {
   ChatMessage,
@@ -233,6 +234,7 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; revealPath?: string } | null>(null);
   const [exportsDir, setExportsDir] = useState('');
   const [lastExportPath, setLastExportPath] = useState('');
+  const [confirmExporting, setConfirmExporting] = useState(false);
   const [folderDragOver, setFolderDragOver] = useState(false);
   const [externalAttachImg, setExternalAttachImg] = useState<{ id: number; dataUrl: string } | null>(null);
   const [externalMentionProject, setExternalMentionProject] = useState<{ id: number; projectId: string } | null>(null);
@@ -1020,6 +1022,96 @@ export default function App() {
     }
   };
 
+  const handleConfirmExportToFolder = async () => {
+    if (confirmExporting) return;
+    setConfirmExporting(true);
+    try {
+      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
+      const hasEdits = content !== originalContent || (activeProject.pdfPatches?.length || 0) > 0;
+      const suffix = hasEdits ? '_已确认修改' : '';
+      let res: { saved: boolean; path: string; filename: string };
+
+      if (activeProject.kind === 'pdf' && (activeProject.pdfDocId || activeProject.sourceDocId)) {
+        const pid = activeProject.pdfDocId || activeProject.sourceDocId!;
+        res = await exportBlobToFolder(
+          '/api/manuscript/export-pdf',
+          {
+            doc_id: pid,
+            title,
+            revised_text: content,
+            pdf_patches: activeProject.pdfPatches || [],
+            source_filename: activeProject.sourceFilename || `${baseStem}.pdf`,
+          },
+          `${baseStem}${suffix}.pdf`,
+        );
+      } else if (activeProject.kind === 'latex_dir' && texWorkspace) {
+        if (texWorkspace.active_file && content !== originalContent) {
+          await api.workspaceSaveFile(texWorkspace.active_file, content, preamble, postamble, texWorkspace.root_dir);
+          setOriginalContent(content);
+        }
+        const safeProj = (texWorkspace.project_name || baseStem || 'paper').replace(/[^\w\u4e00-\u9fa5.-]/g, '_');
+        res = await exportBlobToFolder(
+          '/api/workspace/export-submission-zip',
+          { root_dir: texWorkspace.root_dir },
+          `${safeProj}${suffix}_submission.zip`,
+        );
+      } else if (activeProject.kind === 'tex') {
+        res = await exportBlobToFolder(
+          '/api/manuscript/export-latex',
+          {
+            title,
+            content,
+            preamble,
+            postamble,
+            source_type: activeProject.kind,
+            doc_id: activeProject.sourceDocId || undefined,
+            source_filename: activeProject.sourceFilename || `${baseStem}.tex`,
+          },
+          `${baseStem}${suffix}.tex`,
+        );
+      } else if (activeProject.kind === 'md') {
+        const origExt = (activeProject.sourceFilename || '').toLowerCase().endsWith('.txt') ? '.txt' : '.md';
+        res = await exportBlobToFolder(
+          '/api/manuscript/export-text',
+          {
+            title,
+            content,
+            doc_id: activeProject.sourceDocId || undefined,
+            source_filename: activeProject.sourceFilename || `${baseStem}${origExt}`,
+          },
+          `${baseStem}${suffix}${origExt}`,
+        );
+      } else {
+        // Word (.docx) or sample -> export clean finalized .docx preserving 100% original Word formatting
+        res = await exportBlobToFolder(
+          '/api/manuscript/export-docx',
+          {
+            title,
+            revised_text: content,
+            original_text: originalContent,
+            track_changes: false,
+            author: settings?.preferences?.author_name || 'PaperHarness',
+            doc_id: activeProject.sourceDocId || undefined,
+            source_filename: activeProject.sourceFilename || `${baseStem}.docx`,
+          },
+          `${baseStem}${suffix}.docx`,
+        );
+      }
+
+      setLastExportPath(res.path);
+      notify(
+        lang === 'zh'
+          ? `已确认修改并直接导出到导出文件夹：${res.filename}`
+          : `Confirmed edits & exported to folder: ${res.filename}`,
+        res.path,
+      );
+    } catch (e: any) {
+      notify(e?.message || (lang === 'zh' ? '导出到导出文件夹失败' : 'Export to folder failed'));
+    } finally {
+      setConfirmExporting(false);
+    }
+  };
+
   const activeStudioInfo = studioMeta.find((s) => s.id === activeTool);
 
   return (
@@ -1151,6 +1243,26 @@ export default function App() {
               </button>
             </>
           )}
+
+          <button
+            className="titlebar-chip"
+            onClick={handleConfirmExportToFolder}
+            disabled={confirmExporting}
+            style={{
+              borderColor: 'var(--sage-border)',
+              color: 'var(--sage)',
+              background: 'var(--sage-soft)',
+              fontWeight: 700,
+            }}
+            title={
+              lang === 'zh'
+                ? `一键确认当前修改，按原格式直接导出到默认导出文件夹（${exportsDir || 'local_data/exports'}），无需弹窗选目录`
+                : `Confirm edits and export directly into default exports folder (${exportsDir || 'local_data/exports'})`
+            }
+          >
+            {confirmExporting ? <Loader2 size={13} className="spin" /> : <CheckCircle2 size={13} />}
+            {lang === 'zh' ? '确认修改导出' : 'Confirm & Export'}
+          </button>
 
           <button
             className="titlebar-chip"
@@ -1781,6 +1893,8 @@ export default function App() {
                       workspaceActiveFile={texWorkspace?.active_file}
                       sourceSplitFocus={sourceSplitFocus}
                       onSourceSplitFocusChange={handleSourceSplitFocusChange}
+                      onConfirmExportToFolder={handleConfirmExportToFolder}
+                      confirmExporting={confirmExporting}
                       onPatchWorkspaceFigure={handleOpenWorkspaceFigureInPatcher}
                       onContentChange={setContent}
                       onVenueChange={setVenue}

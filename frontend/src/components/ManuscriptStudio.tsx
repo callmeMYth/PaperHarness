@@ -93,6 +93,8 @@ interface Props {
   workspaceActiveFile?: string;
   sourceSplitFocus?: boolean;
   onSourceSplitFocusChange?: (expanded: boolean) => void;
+  onConfirmExportToFolder?: () => void;
+  confirmExporting?: boolean;
   onPatchWorkspaceFigure?: (ref: string) => void;
   onContentChange: (c: string) => void;
   onVenueChange: (v: string) => void;
@@ -145,6 +147,8 @@ export const ManuscriptStudio: React.FC<Props> = ({
   workspaceMainTex,
   workspaceActiveFile,
   onSourceSplitFocusChange,
+  onConfirmExportToFolder,
+  confirmExporting,
   onPatchWorkspaceFigure,
   onContentChange,
   onVenueChange,
@@ -1090,6 +1094,18 @@ export const ManuscriptStudio: React.FC<Props> = ({
             <button className={`btn btn-sm ${agentOpen ? 'btn-primary' : ''}`} onClick={() => setAgentOpen((v) => !v)}>
               <Sparkles size={13} /> {lang === 'zh' ? `润色卡片${editCards.length ? ` (${editCards.length})` : ''}` : `Edits${editCards.length ? ` (${editCards.length})` : ''}`}
             </button>
+            {onConfirmExportToFolder && (
+              <button
+                type="button"
+                className="btn btn-sage btn-sm"
+                onClick={onConfirmExportToFolder}
+                disabled={confirmExporting}
+                title={lang === 'zh' ? '确认当前全部修改，按原格式一键直接导出到导出文件夹 (local_data/exports/)' : 'Confirm all edits and export directly to exports folder'}
+              >
+                {confirmExporting ? <Loader2 size={13} className="spin" /> : <CheckCircle2 size={13} />}
+                {lang === 'zh' ? '确认修改导出' : 'Confirm & Export'}
+              </button>
+            )}
           </div>
         </div>
 

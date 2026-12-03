@@ -2,6 +2,11 @@
 
 All notable changes to **PaperHarness** are documented in this file.
 
+## [2.2.1] - 2026-12-03
+
+### Added
+- **One-Click Confirm & Export to Exports Folder (`确认修改导出`)**: Added a dedicated `确认修改导出` button in both the desktop titlebar and the Manuscript Studio toolbar. Automatically exports the active paper in its native lossless format (`.pdf` with visual patches, clean finalized `.docx`, `.tex`, `.md`/`.txt`, or LaTeX workspace `_submission.zip`) directly into `local_data/exports/` without Save-As popups, with 1-click Explorer reveal and automatic timestamp suffix fallback if the destination file is currently open.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added & Improved

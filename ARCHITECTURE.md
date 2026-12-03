@@ -12,7 +12,7 @@
 - **项目名称**：**PaperHarness**（独立无边框 Windows 学术论文写作、精读与科研绘图桌面工作台）
 - **项目路径**：`e:\transfer\paper-harness`（Git 仓库根目录）
 - **GitHub 仓库**：`https://github.com/callmeMYth/PaperHarness`（主分支：`main`）
-- **当前代码版本**：`backend/version.py` -> `APP_VERSION = "2.2.0"`
+- **当前代码版本**：`backend/version.py` -> `APP_VERSION = "2.2.1"`
 - **核心技术栈**：
   - **桌面壳层**：`pywebview`（Microsoft Edge WebView2 无边框窗口 `frameless=True`，提供原生文件/文件夹选择框、拖拽完整路径捕获与窗口控制桥 `window.pywebview.api`）
   - **后端引擎**：Python 3.12 + FastAPI + Uvicorn（默认监听 `127.0.0.1:8765`，端口被占用时桌面端自动分配空闲端口）+ `httpx` + `PyMuPDF (pymupdf)` + `python-docx` + `python-pptx` + `matplotlib` + `Pillow` + `BeautifulSoup4`
@@ -57,7 +57,7 @@
 ### 2.2 后端模块（`backend/`）
 | 文件路径 | 核心职责与关键函数 |
 | :--- | :--- |
-| `backend/version.py` | 全局版本号 `APP_VERSION = "2.2.0"` 与仓库常量 `GITHUB_REPO = "callmeMYth/PaperHarness"`。 |
+| `backend/version.py` | 全局版本号 `APP_VERSION = "2.2.1"` 与仓库常量 `GITHUB_REPO = "callmeMYth/PaperHarness"`。 |
 | `backend/config.py` | 路径解析（兼容源码与 PyInstaller `_MEIPASS`）、热插拔语料目录发现 `get_skill_dir()`、厂商预设列表 `_PRESET_SPECS`（国内 9 家 + 统一 `第三方 (claude_relay)` + 本地 3 家）、`load_settings()` / `save_settings()` / `mask_key()`。 |
 | `backend/main.py` | FastAPI 实例、全部 `/api/*` 路由定义，以及静态前端托管（**优先挂载 `local_data/app_patch/frontend/dist`**，回退 `frontend/dist`）。 |
 | `backend/services/llm_gateway.py` | 多协议大模型网关：实时 `/models` 探测；`anthropic_relay` 按模型名自动分流 **Claude 原生 `/v1/messages`**、**Gemini 原生 `v1beta :streamGenerateContent?alt=sse`**、**OpenAI `/v1/chat/completions`**；实时分离 `thinking` 与 `text` 流（含 `<think>` 标签流式切分）；HTML 网页响应拦截；HTTP 429/502/503/529 指数退避自动重试（3 次）；学术润色/双步防翻译腔引擎 `stream_academic_agent()`（注入按 `source_type` 区分的严格原格式锁定约束；英文润色 `polish` 强制通过 `_split_manuscript_into_sections()` 按章节/分段推进并逐句输出 `suggest`/`keep` 建议卡片，禁止一次性改写全文）；源码悬浮条精准改稿智能体 `stream_source_edit_agent()`（支持选区精准替换与全稿外科手术式补丁 `_apply_surgical_source_edits()`，严格按原文档格式锁定）。 |
@@ -79,7 +79,7 @@
 | 文件路径 | 核心职责与状态契约 |
 | :--- | :--- |
 | `frontend/src/types.ts` | 全局 TypeScript 类型定义：`PaperProject`（含 `postamble`、`sourceFilename`、`sourceDocId`、`pdfDocId`、`pdfPatches`、`author`、`texWorkspace`）、`PdfVisualPatch`、`EditCard`（含 `location`/`keep`）、`FormulaBlock`（含 `section`/`page`/`orig_latex`/`orig_env`/`wrapped_aligned`/`raw`）、`FormulaDiagnostic`、`FormulaRecommendation`（含 `corpus_basis`/`can_replace`/`original_snippet`/`revised_snippet`）、`CorpusFormulaExemplar`、`TexWorkspaceInfo`（含 `compiled_pdf`）、`SavedDiagramItem`、`MemoryStorePayload`、`DiagramBlueprint`、`SettingsPayload` 等。 |
-| `frontend/src/api.ts` | 全部后端 REST 接口封装（含 `pdfReaderBlocks`/`pdfPreviewPageBlob`/`wordReaderInfo`）、桌面原生保存对话框桥接 `saveExportBlob()`、`downloadBlob()`（支持 RFC 5987 `filename*=UTF-8''` 中文文件名解码）、SSE 流读取器 `readSse()`（`streamOmniChat`、`streamFormulaAdvisor`、`streamSourceEditAgent` 均支持 `AbortSignal`）。 |
+| `frontend/src/api.ts` | 全部后端 REST 接口封装（含 `pdfReaderBlocks`/`pdfPreviewPageBlob`/`wordReaderInfo`）、桌面原生保存对话框桥接 `saveExportBlob()`、`downloadBlob()`（支持 RFC 5987 `filename*=UTF-8''` 中文文件名解码）、一键直出至默认导出目录 `exportBlobToFolder()`、SSE 流读取器 `readSse()`（`streamOmniChat`、`streamFormulaAdvisor`、`streamSourceEditAgent` 均支持 `AbortSignal`）。 |
 | `frontend/src/i18n.ts` | 中英双语词典（默认简体中文 `zh`）。 |
 | `frontend/src/App.tsx` | 顶层无边框三栏工作台壳层（**最左窄图标栏 + 可折叠多论文工作区与对话历史侧栏 + 中间主对话窗 + 右侧动态工具工作台**；在「源码编辑」展开对半实时预览时通过 `sourceSplitFocus` 自动临时收起左侧边栏与对话窗，使源码与实时渲染严格 50/50 铺满主视区，收起预览后自动恢复）。负责启动时从 `/api/state` 恢复状态并自动 `workspaceActivate`、1 秒防抖落盘保存、多会话并发流管理 `streamingMap` + `abortMapRef`、**全局字体与字号缩放调节面板**（左下 `Aa` 弹窗支持 80%–140% 根级 CSS `zoom` 无死锁实时缩放、5 套界面字体预设及 `Ctrl + / - / 0` 快捷键）、**格式自适应顶栏导出按钮**、向对话透传 `source_type`、启动静默检查 GitHub 热更新、处理 Omni-Agent `ui_action` 事件。 |
 | `frontend/src/components/ConversationPane.tsx` | 主对话面板：支持 `@论文名` 弹窗多选引用工作区、多图粘贴/拖拽上传、深度思考开关、**0.1 秒实时跳动的深度思考计时器**、停止当前会话按钮、工具执行状态卡片（含 SVG/PNG 预览与一键跳转工作台）、完整学术 Markdown 渲染 `<ChatMarkdown />`。 |
@@ -102,7 +102,7 @@
 ### 3.1 系统、配置与模型中心
 - `GET /api/health` -> 健康检查、导出目录与语料技能挂载状态
 - `POST /api/system/reveal` -> 在 Windows 资源管理器中选中/打开指定路径
-- `POST /api/system/save-export` -> 浏览器模式下将导出文件写入 `local_data/exports/`
+- `POST /api/system/save-export` -> 将导出文件直接写入 `local_data/exports/`（支持「确认修改导出」一键直出，目标文件被 Word/PDF 占用时自动附加时间戳后缀防报错）
 - `GET /api/sample` -> 获取示例论文、示例数据集、流程图模板与主题定义
 - `GET /api/settings` -> 获取脱敏后的模型配置、角色路由、搜索配置与偏好
 - `POST /api/settings/provider` / `DELETE /api/settings/provider/{provider_id}` -> 新增/更新/删除模型服务商

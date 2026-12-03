@@ -216,12 +216,21 @@ class SaveExportReq(BaseModel):
 @app.post("/api/system/save-export")
 def api_system_save_export(req: SaveExportReq) -> dict[str, Any]:
     import base64
+    from datetime import datetime
 
     exports_dir = PROJECT_ROOT / "local_data" / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r'[<>:"/\\|?*]+', "_", Path(req.filename).name) or "export.bin"
     target = exports_dir / safe_name
-    target.write_bytes(base64.b64decode(req.data_b64))
+    raw = base64.b64decode(req.data_b64)
+    try:
+        target.write_bytes(raw)
+    except PermissionError:
+        # Target file may be open in Word/PDF viewer — write cleanly with a timestamp suffix
+        ts = datetime.now().strftime("%H%M%S")
+        target = exports_dir / f"{target.stem}_{ts}{target.suffix}"
+        target.write_bytes(raw)
+        safe_name = target.name
     return {"ok": True, "path": str(target), "filename": safe_name}
 
 
