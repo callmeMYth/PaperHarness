@@ -2,6 +2,15 @@
 
 All notable changes to **PaperHarness** are documented in this file.
 
+## [2.2.0] - 2026-12-03
+
+### Added & Improved
+- **Whole-Paper PDF & Word Reader**: Removed standalone simulated live typeset reader; focused Paper Reader strictly on whole-document original **PDF 精读** and native paginated **Word 精读** (isolated Word/WPS/LibreOffice pagination with heading bookmarks + zero-dependency OOXML fallback).
+- **Whole-Paper 3,000-Paper-Corpus Formula Advisor & Reliable Import**: Refactored Formula Studio to keep the entire paper visible on the left while docking a 3,000-paper corpus-grounded Formula Advisor panel on the right; added LaTeX-safe JSON repair, cross-format `POST /api/formula/apply` (single/multi-file LaTeX write-back with `.bak`, Word `$$...$$` lock, and live PDF visual equation patches).
+- **Source Editor 50/50 Split Live Preview + Floating Agent Bar**: Expandable 50/50 split preview (`Ctrl+\`) that auto-collapses sidebar/chat for full-width editing, paired with a floating `需要更改什么？` command bar (`Ctrl+K`) that directly applies surgical agent edits with instant Keep / One-Click Undo + Diff view.
+- **Global Font & Zoom Controls + PDF Micro-Edit Sizing Fix**: Fixed global UI scale (`Aa` popover: 80%–140% zero-deadlock CSS zoom, 5 font presets, `Ctrl +/-/0`) and PDF micro-edit live font/size rendering.
+- **91.7% Corpus & Bundle Slimming**: Losslessly compressed 104,474-sentence 3,000-paper corpus (`79.48 MB → 6.58 MB`) and added portable bundle binary/asset pruning in `build_exe.py`.
+
 ## [2.0.0] - 2026-11-25
 
 ### Added

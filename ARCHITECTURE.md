@@ -12,7 +12,7 @@
 - **项目名称**：**PaperHarness**（独立无边框 Windows 学术论文写作、精读与科研绘图桌面工作台）
 - **项目路径**：`e:\transfer\paper-harness`（Git 仓库根目录）
 - **GitHub 仓库**：`https://github.com/callmeMYth/PaperHarness`（主分支：`main`）
-- **当前代码版本**：`backend/version.py` -> `APP_VERSION = "2.1.0"`
+- **当前代码版本**：`backend/version.py` -> `APP_VERSION = "2.2.0"`
 - **核心技术栈**：
   - **桌面壳层**：`pywebview`（Microsoft Edge WebView2 无边框窗口 `frameless=True`，提供原生文件/文件夹选择框、拖拽完整路径捕获与窗口控制桥 `window.pywebview.api`）
   - **后端引擎**：Python 3.12 + FastAPI + Uvicorn（默认监听 `127.0.0.1:8765`，端口被占用时桌面端自动分配空闲端口）+ `httpx` + `PyMuPDF (pymupdf)` + `python-docx` + `python-pptx` + `matplotlib` + `Pillow` + `BeautifulSoup4`
@@ -57,7 +57,7 @@
 ### 2.2 后端模块（`backend/`）
 | 文件路径 | 核心职责与关键函数 |
 | :--- | :--- |
-| `backend/version.py` | 全局版本号 `APP_VERSION = "2.1.0"` 与仓库常量 `GITHUB_REPO = "callmeMYth/PaperHarness"`。 |
+| `backend/version.py` | 全局版本号 `APP_VERSION = "2.2.0"` 与仓库常量 `GITHUB_REPO = "callmeMYth/PaperHarness"`。 |
 | `backend/config.py` | 路径解析（兼容源码与 PyInstaller `_MEIPASS`）、热插拔语料目录发现 `get_skill_dir()`、厂商预设列表 `_PRESET_SPECS`（国内 9 家 + 统一 `第三方 (claude_relay)` + 本地 3 家）、`load_settings()` / `save_settings()` / `mask_key()`。 |
 | `backend/main.py` | FastAPI 实例、全部 `/api/*` 路由定义，以及静态前端托管（**优先挂载 `local_data/app_patch/frontend/dist`**，回退 `frontend/dist`）。 |
 | `backend/services/llm_gateway.py` | 多协议大模型网关：实时 `/models` 探测；`anthropic_relay` 按模型名自动分流 **Claude 原生 `/v1/messages`**、**Gemini 原生 `v1beta :streamGenerateContent?alt=sse`**、**OpenAI `/v1/chat/completions`**；实时分离 `thinking` 与 `text` 流（含 `<think>` 标签流式切分）；HTML 网页响应拦截；HTTP 429/502/503/529 指数退避自动重试（3 次）；学术润色/双步防翻译腔引擎 `stream_academic_agent()`（注入按 `source_type` 区分的严格原格式锁定约束；英文润色 `polish` 强制通过 `_split_manuscript_into_sections()` 按章节/分段推进并逐句输出 `suggest`/`keep` 建议卡片，禁止一次性改写全文）；源码悬浮条精准改稿智能体 `stream_source_edit_agent()`（支持选区精准替换与全稿外科手术式补丁 `_apply_surgical_source_edits()`，严格按原文档格式锁定）。 |
