@@ -71,9 +71,11 @@ from backend.services.doc_io import (
     DOC_ASSETS_DIR,
     SAMPLE_PAPER,
     export_docx_bytes,
+    export_docx_to_pdf_bytes,
     export_latex_bytes,
     export_latex_string,
     export_pdf_bytes,
+    get_export_capabilities,
     get_pdf_page_blocks,
     get_pdf_reader_info,
     get_word_reader_info,
@@ -887,6 +889,11 @@ async def api_search_term(req: TermLookupReq) -> dict[str, Any]:
     return await lookup_term_online(req.term, domain=req.domain)
 
 
+@app.get("/api/manuscript/export-capabilities")
+def api_export_capabilities() -> dict[str, Any]:
+    return get_export_capabilities()
+
+
 class ExportDocxReq(BaseModel):
     title: str
     revised_text: str
@@ -895,6 +902,8 @@ class ExportDocxReq(BaseModel):
     author: str = "PaperHarness Co-Author"
     doc_id: str | None = None
     source_filename: str | None = None
+    source_type: str = ""
+    workspace_root: str | None = None
 
 
 @app.post("/api/manuscript/export-docx")
@@ -906,6 +915,8 @@ def api_export_docx(req: ExportDocxReq) -> Response:
         track_changes=req.track_changes,
         author=req.author,
         doc_id=req.doc_id,
+        source_type=req.source_type,
+        workspace_root=req.workspace_root,
     )
     stem = _safe_export_stem(req.source_filename, req.title, "manuscript")
     suffix = "_tracked" if req.track_changes else ""
@@ -914,6 +925,41 @@ def api_export_docx(req: ExportDocxReq) -> Response:
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": _content_disposition(f"{stem}{suffix}.docx")},
     )
+
+
+class ExportDocxPdfReq(BaseModel):
+    title: str
+    revised_text: str
+    original_text: str | None = None
+    track_changes: bool = False
+    author: str = "PaperHarness Co-Author"
+    doc_id: str | None = None
+    source_filename: str | None = None
+    source_type: str = ""
+    workspace_root: str | None = None
+
+
+@app.post("/api/manuscript/export-docx-pdf")
+def api_export_docx_pdf(req: ExportDocxPdfReq) -> Response:
+    try:
+        raw = export_docx_to_pdf_bytes(
+            title=req.title,
+            revised_text=req.revised_text,
+            doc_id=req.doc_id,
+            original_text=req.original_text,
+            track_changes=req.track_changes,
+            author=req.author,
+            source_type=req.source_type,
+            workspace_root=req.workspace_root,
+        )
+        stem = _safe_export_stem(req.source_filename, req.title, "manuscript")
+        return Response(
+            content=raw,
+            media_type="application/pdf",
+            headers={"Content-Disposition": _content_disposition(f"{stem}.pdf")},
+        )
+    except Exception as e:
+        raise HTTPException(400, str(e))
 
 
 class ExportLatexReq(BaseModel):

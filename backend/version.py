@@ -1,5 +1,5 @@
 """Semantic version constant for PaperHarness (overridden automatically by local_data/app_patch)."""
 from __future__ import annotations
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 GITHUB_REPO = "callmeMYth/PaperHarness"

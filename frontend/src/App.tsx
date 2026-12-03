@@ -1,13 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Archive,
   AtSign,
   BarChart3,
   BookMarked,
   BookOpen,
   Brain,
   CheckCircle2,
-  FileCode2,
   FileText,
   FileUp,
   FolderInput,
@@ -28,7 +26,7 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import { api, downloadBlob, exportBlobToFolder } from './api';
+import { api } from './api';
 import { CitationStudio } from './components/CitationStudio';
 import {
   ChatMessage,
@@ -36,6 +34,7 @@ import {
 } from './components/ConversationPane';
 import { DataTableStudio, ExternalChartPayload } from './components/DataTableStudio';
 import { DiagramRefinementPayload, DiagramStudio } from './components/DiagramStudio';
+import { ExportPaperModal } from './components/ExportPaperModal';
 import { FigurePatcherStudio, IncomingRasterPayload } from './components/FigurePatcherStudio';
 import { ExternalManuscriptAction, ManuscriptStudio } from './components/ManuscriptStudio';
 import { ModelHubModal, TabKey } from './components/ModelHubModal';
@@ -234,7 +233,7 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; revealPath?: string } | null>(null);
   const [exportsDir, setExportsDir] = useState('');
   const [lastExportPath, setLastExportPath] = useState('');
-  const [confirmExporting, setConfirmExporting] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const [folderDragOver, setFolderDragOver] = useState(false);
   const [externalAttachImg, setExternalAttachImg] = useState<{ id: number; dataUrl: string } | null>(null);
   const [externalMentionProject, setExternalMentionProject] = useState<{ id: number; projectId: string } | null>(null);
@@ -918,199 +917,7 @@ export default function App() {
     activeProv && (activeProv.has_key || activeProv.region === 'local') && (activeRoute?.model || activeProv.default_model),
   );
 
-  const handleExportWord = async (forceClean = false) => {
-    try {
-      const tracked = !forceClean && content !== originalContent;
-      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
-      const fallbackName = `${baseStem}${tracked ? '_tracked' : ''}.docx`;
-      const res = await downloadBlob(
-        '/api/manuscript/export-docx',
-        {
-          title,
-          revised_text: content,
-          original_text: originalContent,
-          track_changes: tracked,
-          author: settings?.preferences?.author_name || 'PaperHarness',
-          doc_id: activeProject.sourceDocId || undefined,
-          source_filename: activeProject.sourceFilename || undefined,
-        },
-        fallbackName,
-      );
-      if (res.saved && !res.path) {
-        notify(
-          tracked
-            ? (lang === 'zh' ? '已按原格式导出 Word 修订版 .docx' : 'Exported Track Changes .docx')
-            : (lang === 'zh' ? '已按原格式导出洁净版 .docx' : 'Exported clean .docx'),
-        );
-      }
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
-  const handleExportLatex = async () => {
-    try {
-      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
-      const res = await downloadBlob(
-        '/api/manuscript/export-latex',
-        {
-          title,
-          content,
-          preamble,
-          postamble,
-          source_type: activeProject.kind,
-          doc_id: activeProject.sourceDocId || undefined,
-          source_filename: activeProject.sourceFilename || undefined,
-        },
-        `${baseStem}.tex`,
-      );
-      if (res.saved && !res.path) notify(lang === 'zh' ? '已按原模板导出 LaTeX .tex 源码' : 'Exported .tex');
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
-  const handleExportPdf = async () => {
-    const pid = activeProject.pdfDocId || activeProject.sourceDocId;
-    if (!pid) {
-      notify(lang === 'zh' ? '当前论文没有原始 PDF 文件，无法导出原排版 PDF' : 'No original PDF available');
-      return;
-    }
-    try {
-      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
-      const res = await downloadBlob(
-        '/api/manuscript/export-pdf',
-        {
-          doc_id: pid,
-          title,
-          revised_text: content,
-          pdf_patches: activeProject.pdfPatches || [],
-          source_filename: activeProject.sourceFilename || `${baseStem}.pdf`,
-        },
-        `${baseStem}.pdf`,
-      );
-      if (res.saved && !res.path) {
-        const hasChanges = content !== originalContent || (activeProject.pdfPatches?.length || 0) > 0;
-        notify(
-          hasChanges
-            ? (lang === 'zh' ? '已按原排版原位导出修改后的 .pdf' : 'Exported in-place patched .pdf')
-            : (lang === 'zh' ? '已无损导出原版 .pdf（零改动）' : 'Exported original .pdf'),
-        );
-      }
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
-  const handleExportText = async () => {
-    try {
-      const origExt = (activeProject.sourceFilename || '').toLowerCase().endsWith('.txt') ? '.txt' : '.md';
-      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
-      const res = await downloadBlob(
-        '/api/manuscript/export-text',
-        {
-          title,
-          content,
-          doc_id: activeProject.sourceDocId || undefined,
-          source_filename: activeProject.sourceFilename || `${baseStem}${origExt}`,
-        },
-        `${baseStem}${origExt}`,
-      );
-      if (res.saved && !res.path) notify(lang === 'zh' ? `已按原格式导出 ${origExt}` : `Exported ${origExt}`);
-    } catch (e: any) {
-      notify(e.message);
-    }
-  };
-
-  const handleConfirmExportToFolder = async () => {
-    if (confirmExporting) return;
-    setConfirmExporting(true);
-    try {
-      const baseStem = (activeProject.sourceFilename || title || 'manuscript').replace(/\.[^.]+$/, '');
-      const hasEdits = content !== originalContent || (activeProject.pdfPatches?.length || 0) > 0;
-      const suffix = hasEdits ? '_已确认修改' : '';
-      let res: { saved: boolean; path: string; filename: string };
-
-      if (activeProject.kind === 'pdf' && (activeProject.pdfDocId || activeProject.sourceDocId)) {
-        const pid = activeProject.pdfDocId || activeProject.sourceDocId!;
-        res = await exportBlobToFolder(
-          '/api/manuscript/export-pdf',
-          {
-            doc_id: pid,
-            title,
-            revised_text: content,
-            pdf_patches: activeProject.pdfPatches || [],
-            source_filename: activeProject.sourceFilename || `${baseStem}.pdf`,
-          },
-          `${baseStem}${suffix}.pdf`,
-        );
-      } else if (activeProject.kind === 'latex_dir' && texWorkspace) {
-        if (texWorkspace.active_file && content !== originalContent) {
-          await api.workspaceSaveFile(texWorkspace.active_file, content, preamble, postamble, texWorkspace.root_dir);
-          setOriginalContent(content);
-        }
-        const safeProj = (texWorkspace.project_name || baseStem || 'paper').replace(/[^\w\u4e00-\u9fa5.-]/g, '_');
-        res = await exportBlobToFolder(
-          '/api/workspace/export-submission-zip',
-          { root_dir: texWorkspace.root_dir },
-          `${safeProj}${suffix}_submission.zip`,
-        );
-      } else if (activeProject.kind === 'tex') {
-        res = await exportBlobToFolder(
-          '/api/manuscript/export-latex',
-          {
-            title,
-            content,
-            preamble,
-            postamble,
-            source_type: activeProject.kind,
-            doc_id: activeProject.sourceDocId || undefined,
-            source_filename: activeProject.sourceFilename || `${baseStem}.tex`,
-          },
-          `${baseStem}${suffix}.tex`,
-        );
-      } else if (activeProject.kind === 'md') {
-        const origExt = (activeProject.sourceFilename || '').toLowerCase().endsWith('.txt') ? '.txt' : '.md';
-        res = await exportBlobToFolder(
-          '/api/manuscript/export-text',
-          {
-            title,
-            content,
-            doc_id: activeProject.sourceDocId || undefined,
-            source_filename: activeProject.sourceFilename || `${baseStem}${origExt}`,
-          },
-          `${baseStem}${suffix}${origExt}`,
-        );
-      } else {
-        // Word (.docx) or sample -> export clean finalized .docx preserving 100% original Word formatting
-        res = await exportBlobToFolder(
-          '/api/manuscript/export-docx',
-          {
-            title,
-            revised_text: content,
-            original_text: originalContent,
-            track_changes: false,
-            author: settings?.preferences?.author_name || 'PaperHarness',
-            doc_id: activeProject.sourceDocId || undefined,
-            source_filename: activeProject.sourceFilename || `${baseStem}.docx`,
-          },
-          `${baseStem}${suffix}.docx`,
-        );
-      }
-
-      setLastExportPath(res.path);
-      notify(
-        lang === 'zh'
-          ? `已确认修改并直接导出到导出文件夹：${res.filename}`
-          : `Confirmed edits & exported to folder: ${res.filename}`,
-        res.path,
-      );
-    } catch (e: any) {
-      notify(e?.message || (lang === 'zh' ? '导出到导出文件夹失败' : 'Export to folder failed'));
-    } finally {
-      setConfirmExporting(false);
-    }
-  };
+  const openExportModal = () => setExportModalOpen(true);
 
   const activeStudioInfo = studioMeta.find((s) => s.id === activeTool);
 
@@ -1209,45 +1016,19 @@ export default function App() {
           </button>
 
           {texWorkspace && (
-            <>
-              <button
-                className="titlebar-chip"
-                onClick={handleSaveBackToWorkspace}
-                title={`写回原文件：${texWorkspace.root_dir}\\${texWorkspace.active_file}`}
-                style={{ borderColor: 'var(--sage-border)', color: 'var(--sage)', background: 'var(--sage-soft)' }}
-              >
-                <Save size={13} /> {lang === 'zh' ? `保存 ${texWorkspace.active_file}` : 'Save TeX'}
-              </button>
-              <button
-                className="titlebar-chip"
-                onClick={async () => {
-                  try {
-                    const fname = `${(texWorkspace.project_name || 'paper').replace(/[^\w\u4e00-\u9fa5.-]/g, '_')}_submission.zip`;
-                    const overrideFiles =
-                      texWorkspace.active_file && content !== originalContent
-                        ? { [texWorkspace.active_file]: { content, preamble, postamble } }
-                        : undefined;
-                    const res = await downloadBlob(
-                      '/api/workspace/export-submission-zip',
-                      { root_dir: texWorkspace.root_dir, override_files: overrideFiles },
-                      fname,
-                    );
-                    if (res.saved && !res.path) notify(lang === 'zh' ? `已打包干净投稿压缩包：${fname}` : `Exported ${fname}`);
-                  } catch (e: any) {
-                    notify(e.message);
-                  }
-                }}
-                title={lang === 'zh' ? '一键清理 .aux/.log/.bak/编译PDF，打包干净的 Overleaf / arXiv 投稿包 (.zip，自动包含当前未保存修改)' : 'Export clean submission.zip (strips .aux/.log/.bak/compiled PDF)'}
-              >
-                <Archive size={13} /> {lang === 'zh' ? '打包投稿 .zip' : 'Submit .zip'}
-              </button>
-            </>
+            <button
+              className="titlebar-chip"
+              onClick={handleSaveBackToWorkspace}
+              title={`写回原文件：${texWorkspace.root_dir}\\${texWorkspace.active_file}`}
+              style={{ borderColor: 'var(--sage-border)', color: 'var(--sage)', background: 'var(--sage-soft)' }}
+            >
+              <Save size={13} /> {lang === 'zh' ? `保存 ${texWorkspace.active_file}` : 'Save TeX'}
+            </button>
           )}
 
           <button
             className="titlebar-chip"
-            onClick={handleConfirmExportToFolder}
-            disabled={confirmExporting}
+            onClick={openExportModal}
             style={{
               borderColor: 'var(--sage-border)',
               color: 'var(--sage)',
@@ -1256,11 +1037,11 @@ export default function App() {
             }}
             title={
               lang === 'zh'
-                ? `一键确认当前修改，按原格式直接导出到默认导出文件夹（${exportsDir || 'local_data/exports'}），无需弹窗选目录`
-                : `Confirm edits and export directly into default exports folder (${exportsDir || 'local_data/exports'})`
+                ? `确认修改并选择导出格式（默认原格式无损，支持直出到 ${exportsDir || 'local_data/exports'} 或另存为）`
+                : `Confirm edits and choose export format (defaults to lossless original format)`
             }
           >
-            {confirmExporting ? <Loader2 size={13} className="spin" /> : <CheckCircle2 size={13} />}
+            <CheckCircle2 size={13} />
             {lang === 'zh' ? '确认修改导出' : 'Confirm & Export'}
           </button>
 
@@ -1270,79 +1051,6 @@ export default function App() {
             title={lastExportPath ? `最近导出：${lastExportPath}` : `默认导出目录：${exportsDir}`}
           >
             <FolderOpen size={13} /> {lang === 'zh' ? '导出位置' : 'Exports'}
-          </button>
-
-          {activeProject.kind === 'pdf' && activeProject.pdfDocId && (
-            <button
-              className="titlebar-chip accent"
-              onClick={handleExportPdf}
-              title={
-                lang === 'zh'
-                  ? 'PDF 进 → 原排版 PDF 出：未改区域 100% 保持原版 PDF，仅在主动修改/微调处原位矢量更新'
-                  : 'Lossless PDF-in / PDF-out export (patches only edited regions in place)'
-              }
-            >
-              <FileText size={13} />{' '}
-              {content !== originalContent || (activeProject.pdfPatches?.length || 0) > 0
-                ? (lang === 'zh' ? '原排版微调 .pdf' : 'Patched .pdf')
-                : (lang === 'zh' ? '原格式 .pdf' : '.pdf')}
-            </button>
-          )}
-
-          {activeProject.kind === 'md' && (
-            <button
-              className="titlebar-chip accent"
-              onClick={handleExportText}
-              title={lang === 'zh' ? '按原格式无损导出 Markdown / 文本文件（保留原始换行与编码）' : 'Export lossless original .md / .txt'}
-            >
-              <FileText size={13} />{' '}
-              {(activeProject.sourceFilename || '').toLowerCase().endsWith('.txt')
-                ? (lang === 'zh' ? '原格式 .txt' : '.txt')
-                : (lang === 'zh' ? '原格式 .md' : '.md')}
-            </button>
-          )}
-
-          <button
-            className={`titlebar-chip ${activeProject.kind === 'tex' || activeProject.kind === 'latex_dir' ? 'accent' : ''}`}
-            onClick={handleExportLatex}
-            title={
-              activeProject.kind === 'tex' || activeProject.kind === 'latex_dir'
-                ? (lang === 'zh' ? '原格式无损导出 .tex（100% 保留原始导言区、宏包、注释、换行与编码）' : 'Lossless original-template .tex export')
-                : (lang === 'zh' ? '另存为 LaTeX .tex（跨格式转换）' : t.export_tex)
-            }
-          >
-            <FileCode2 size={13} /> {activeProject.kind === 'tex' || activeProject.kind === 'latex_dir' ? (lang === 'zh' ? '原格式 .tex' : '.tex') : '.tex'}
-          </button>
-
-          {activeProject.kind === 'docx' && content !== originalContent && (
-            <button
-              className="titlebar-chip"
-              onClick={() => handleExportWord(true)}
-              title={lang === 'zh' ? '导出洁净版 Word（不含修订红线，100% 保留原文档字体、页边距、页眉页脚、分栏、插图、表格与公式）' : 'Export clean .docx preserving 100% original formatting'}
-            >
-              <FileText size={13} /> {lang === 'zh' ? '洁净 .docx' : 'Clean .docx'}
-            </button>
-          )}
-
-          <button
-            className={`titlebar-chip ${activeProject.kind === 'docx' || activeProject.kind === 'sample' ? 'accent' : ''}`}
-            onClick={() => handleExportWord(false)}
-            title={
-              activeProject.kind === 'docx'
-                ? (lang === 'zh' ? '基于原 Word 模板原位更新（100% 保留原字体、页边距、页眉页脚、分栏、插图、表格、引用域与公式）' : 'Lossless in-place .docx export preserving 100% original layout')
-                : activeProject.kind === 'pdf'
-                  ? (lang === 'zh' ? '另存为单栏 Word（跨格式转换；如需 100% 保持原 PDF 排版请点左侧「原格式 .pdf」）' : 'Convert to clean .docx (use .pdf export for exact original PDF layout)')
-                  : t.export_docx
-            }
-          >
-            <FileText size={13} />{' '}
-            {activeProject.kind === 'docx'
-              ? content !== originalContent
-                ? (lang === 'zh' ? '原格式修订 .docx' : 'Tracked .docx')
-                : (lang === 'zh' ? '原格式 .docx' : '.docx')
-              : content !== originalContent
-                ? (lang === 'zh' ? '修订 .docx' : 'Tracked')
-                : '.docx'}
           </button>
 
           <div className="win-controls">
@@ -1893,8 +1601,7 @@ export default function App() {
                       workspaceActiveFile={texWorkspace?.active_file}
                       sourceSplitFocus={sourceSplitFocus}
                       onSourceSplitFocusChange={handleSourceSplitFocusChange}
-                      onConfirmExportToFolder={handleConfirmExportToFolder}
-                      confirmExporting={confirmExporting}
+                      onConfirmExportToFolder={openExportModal}
                       onPatchWorkspaceFigure={handleOpenWorkspaceFigureInPatcher}
                       onContentChange={setContent}
                       onVenueChange={setVenue}
@@ -2006,6 +1713,31 @@ export default function App() {
           onNotify={notify}
         />
       )}
+
+      <ExportPaperModal
+        open={exportModalOpen}
+        lang={lang}
+        project={activeProject}
+        title={title}
+        content={content}
+        originalContent={originalContent}
+        preamble={preamble}
+        postamble={postamble}
+        authorName={settings?.preferences?.author_name || 'PaperHarness'}
+        texWorkspace={texWorkspace}
+        exportsDir={exportsDir}
+        onClose={() => setExportModalOpen(false)}
+        onSaveWorkspaceBeforeExport={async () => {
+          if (texWorkspace?.active_file && content !== originalContent) {
+            await api.workspaceSaveFile(texWorkspace.active_file, content, preamble, postamble, texWorkspace.root_dir);
+            setOriginalContent(content);
+          }
+        }}
+        onExported={({ path }) => {
+          if (path) setLastExportPath(path);
+        }}
+        onNotify={notify}
+      />
 
       {toast && (
         <div className="toast">

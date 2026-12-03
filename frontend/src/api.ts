@@ -207,6 +207,13 @@ export const api = {
   },
   wordReaderInfo: (p: { doc_id: string; title?: string; revised_text?: string; force_refresh?: boolean }) =>
     req<any>('/api/word-reader/info', p),
+  exportCapabilities: () =>
+    req<{
+      word_to_pdf_engine: string | null;
+      has_word_to_pdf: boolean;
+      tex_compiler: string | null;
+      has_tex_compiler: boolean;
+    }>('/api/manuscript/export-capabilities', undefined, 'GET'),
 
   // Full App State Persistence (Projects + Diagrams + Sessions)
   loadAppState: () => req<any>('/api/state', undefined, 'GET'),

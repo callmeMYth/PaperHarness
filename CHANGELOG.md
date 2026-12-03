@@ -2,6 +2,15 @@
 
 All notable changes to **PaperHarness** are documented in this file.
 
+## [2.2.2] - 2026-12-03
+
+### Added & Improved
+- **Unified Export Format Modal (`ExportPaperModal`) & Titlebar Cleanup**: Consolidated all scattered format export buttons (`.pdf`, `.md`, `.tex`, clean `.docx`, tracked `.docx`, submission `.zip`) into a single `确认修改导出` modal. Always pre-selects the lossless original format by default, surfaces honest cross-format conversion warnings, toggles Word Clean vs. Track Changes output, lets users edit the filename, and supports both direct export to `local_data/exports/` and custom Save-As.
+- **Word (`.docx`) → 1:1 Paginated PDF Direct Export**: Added `GET /api/manuscript/export-capabilities` and `POST /api/manuscript/export-docx-pdf`, reusing the isolated Word/WPS/LibreOffice engine (and cached Word Reader previews) to export 1:1 original-layout PDFs with heading bookmarks.
+- **Upgraded Structured Cross-Format Converters (`doc_io.py`)**:
+  - **Word / Markdown → LaTeX (`.tex`)**: Converts bold/italic/inline code, Markdown pipe tables → `booktabs` three-line tables, `$$...$$` → `equation`/`align`, lists → `itemize`/`enumerate`, safely escapes LaTeX reserved characters outside math, and auto-detects CJK (`\usepackage{xeCJK}`).
+  - **LaTeX → Word (`.docx`)**: Converts `\begin{abstract}`, `tabular` → native Word three-line tables, `\begin{itemize}`/`enumerate`, inline `\textbf`/`\textit`/`\emph`/`\cite`/`\ref`, preserves native editable OMML equations, and embeds real workspace `\includegraphics` figures (including rasterized `.pdf`/`.svg` assets).
+
 ## [2.2.1] - 2026-12-03
 
 ### Added

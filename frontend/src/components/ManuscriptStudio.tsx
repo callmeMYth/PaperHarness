@@ -1100,7 +1100,11 @@ export const ManuscriptStudio: React.FC<Props> = ({
                 className="btn btn-sage btn-sm"
                 onClick={onConfirmExportToFolder}
                 disabled={confirmExporting}
-                title={lang === 'zh' ? '确认当前全部修改，按原格式一键直接导出到导出文件夹 (local_data/exports/)' : 'Confirm all edits and export directly to exports folder'}
+                title={
+                  lang === 'zh'
+                    ? '点击弹窗选择导出格式（默认原格式无损，支持直出到导出文件夹或另存为）'
+                    : 'Choose export format (lossless native default; export to folder or Save As)'
+                }
               >
                 {confirmExporting ? <Loader2 size={13} className="spin" /> : <CheckCircle2 size={13} />}
                 {lang === 'zh' ? '确认修改导出' : 'Confirm & Export'}

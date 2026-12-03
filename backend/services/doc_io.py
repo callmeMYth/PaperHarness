@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -28,6 +29,7 @@ from typing import Any
 
 import pymupdf
 from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
@@ -1716,6 +1718,112 @@ def render_word_preview_page_png(doc_id: str, preview_key: str = "orig", page_nu
     return render_pdf_page_png(pdf_path, page_num=page_num, dpi=dpi)
 
 
+def get_export_capabilities() -> dict[str, Any]:
+    """Fast (<2ms), zero-side-effect probe of local native export engines (Word/WPS/LibreOffice & optional TeX)."""
+    word_engine: str | None = None
+    if os.name == "nt":
+        try:
+            import winreg
+
+            for prog_id, label in (
+                ("Word.Application", "word_com"),
+                ("KWPS.Application", "wps_com"),
+                ("WPS.Application", "wps_com"),
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, prog_id):
+                        word_engine = label
+                        break
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    if not word_engine:
+        soffice = shutil.which("soffice") or shutil.which("libreoffice")
+        if not soffice and os.name == "nt":
+            for cand in (
+                r"C:\Program Files\LibreOffice\program\soffice.exe",
+                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+            ):
+                if Path(cand).exists():
+                    soffice = cand
+                    break
+        if soffice:
+            word_engine = "libreoffice"
+
+    tex_compiler: str | None = None
+    for cmd in ("xelatex", "pdflatex", "lualatex", "tectonic"):
+        if shutil.which(cmd):
+            tex_compiler = cmd
+            break
+
+    return {
+        "word_to_pdf_engine": word_engine,
+        "has_word_to_pdf": bool(word_engine),
+        "tex_compiler": tex_compiler,
+        "has_tex_compiler": bool(tex_compiler),
+    }
+
+
+def export_docx_to_pdf_bytes(
+    title: str,
+    revised_text: str,
+    doc_id: str | None = None,
+    original_text: str | None = None,
+    track_changes: bool = False,
+    author: str = "PaperHarness Co-Author",
+    source_type: str = "",
+    workspace_root: str | None = None,
+) -> bytes:
+    """Export a Word (`.docx`) paper directly to a 1:1 paginated PDF using the isolated Word/WPS/LibreOffice engine.
+    - For an imported `.docx` without Track Changes, reuses `get_word_reader_info()` so cached 1:1 previews export
+      instantly while preserving exact original Word typography, columns, tables, figures, OMML equations & bookmarks.
+    - Also supports exporting tracked `.docx` or non-`.docx` manuscripts through a temporary `.docx` conversion.
+    """
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", doc_id or "")
+    has_src_docx = bool(safe_id and (DOC_ASSETS_DIR / safe_id / "source.docx").exists())
+
+    if has_src_docx and not track_changes:
+        info = get_word_reader_info(
+            doc_id=safe_id,
+            title=title,
+            revised_text=revised_text,
+            force_refresh=False,
+        )
+        if info.get("mode") == "pdf_pages":
+            pdf_path = DOC_ASSETS_DIR / safe_id / f"preview_{info['preview_key']}.pdf"
+            if pdf_path.exists() and pdf_path.stat().st_size >= 200:
+                return pdf_path.read_bytes()
+        raise RuntimeError(
+            "本机未检测到 Microsoft Word / WPS / LibreOffice，无法将 Word 转为 1:1 原排版 PDF。"
+            "建议先选择原格式 .docx 导出，再在 Word 或 WPS 中另存为 PDF。"
+        )
+
+    docx_bytes = export_docx_bytes(
+        title=title,
+        revised_text=revised_text,
+        original_text=original_text,
+        track_changes=track_changes,
+        author=author,
+        doc_id=safe_id or None,
+        source_type=source_type,
+        workspace_root=workspace_root,
+    )
+    with tempfile.TemporaryDirectory(prefix="ph_docx2pdf_") as tmpdir:
+        td = Path(tmpdir)
+        in_docx = td / "manuscript.docx"
+        out_pdf = td / "manuscript.pdf"
+        in_docx.write_bytes(docx_bytes)
+        conv = _convert_docx_to_pdf_native(in_docx, out_pdf)
+        if conv and out_pdf.exists() and out_pdf.stat().st_size >= 200:
+            return out_pdf.read_bytes()
+    raise RuntimeError(
+        "本机未检测到 Microsoft Word / WPS / LibreOffice，无法直接生成 Word 排版 PDF。"
+        "建议导出 .docx 后在 Word 或 WPS 中另存为 PDF。"
+    )
+
+
 def import_arxiv_paper(arxiv_id: str) -> dict[str, Any]:
     """Fetch arXiv LaTeXML HTML preserving math formulas via existing paper_io logic."""
     import requests
@@ -3064,14 +3172,348 @@ def _add_fresh_docx_table(doc: Any, rows: list[list[str]]) -> None:
                     run.bold = True
 
 
+# ---------- Cross-Format Conversion Helpers (LaTeX <-> Word / Markdown) ----------
+_LATEX_TOP_ENV_RE = re.compile(
+    r"\\begin\{(abstract|table\*?|tabular\*?|figure\*?|itemize|enumerate|equation\*?|align\*?|gather\*?|multline\*?)\}"
+    r"([\s\S]*?)"
+    r"\\end\{\1\}",
+    re.S,
+)
+
+
+def _strip_latex_comments_safe(text: str) -> str:
+    """Remove unescaped LaTeX `% ...` line comments while preserving `\\%`."""
+    out_lines: list[str] = []
+    for ln in (text or "").replace("\r\n", "\n").splitlines():
+        if re.match(r"^\s*%", ln):
+            continue
+        i = 0
+        cut = len(ln)
+        while i < len(ln):
+            if ln[i] == "%":
+                bs = 0
+                j = i - 1
+                while j >= 0 and ln[j] == "\\":
+                    bs += 1
+                    j -= 1
+                if bs % 2 == 0:
+                    cut = i
+                    break
+            i += 1
+        out_lines.append(ln[:cut].rstrip())
+    return "\n".join(out_lines)
+
+
+def _extract_balanced_brace(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Given `text[open_idx] == '{'`, return `(inner_text, end_idx_exclusive)` handling nested `{}` & `\\{`/`\\}`."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "{":
+        return None
+    depth = 0
+    i = open_idx
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i + 1
+        i += 1
+    return None
+
+
+def _replace_latex_1arg_cmd(text: str, cmds: tuple[str, ...], wrap_fn) -> str:
+    """Replace 1-argument LaTeX macros (supporting nested braces) with `wrap_fn(inner)`."""
+    pat = re.compile(r"\\(?:" + "|".join(re.escape(c) for c in cmds) + r")\s*\{")
+    for _ in range(4):
+        m = pat.search(text)
+        if not m:
+            break
+        parts: list[str] = []
+        pos = 0
+        changed = False
+        while True:
+            m = pat.search(text, pos)
+            if not m:
+                parts.append(text[pos:])
+                break
+            open_idx = m.end() - 1
+            parsed = _extract_balanced_brace(text, open_idx)
+            if parsed is None:
+                parts.append(text[pos : m.end()])
+                pos = m.end()
+                continue
+            inner, end_idx = parsed
+            parts.append(text[pos : m.start()])
+            parts.append(str(wrap_fn(inner)))
+            pos = end_idx
+            changed = True
+        text = "".join(parts)
+        if not changed:
+            break
+    return text
+
+
+def _latex_inline_to_md(text: str) -> str:
+    """Convert inline LaTeX prose macros into clean Markdown/text for Word export while leaving math spans 100% intact."""
+    if not text:
+        return ""
+    # 1. Protect math spans so `$ ... $`, `$$ ... $$`, `\[ ... \]`, `\begin{equation}...\end{equation}` stay pristine for OMML
+    protected: list[str] = []
+
+    def _stash_math(m: re.Match[str]) -> str:
+        idx = len(protected)
+        protected.append(m.group(0))
+        return f"\uE030M{idx}\uE031"
+
+    s = _MATH_TOKEN_RE.sub(_stash_math, text)
+
+    # 2. Convert 2-arg \href{url}{label} -> label
+    href_pat = re.compile(r"\\href\s*\{")
+    pos = 0
+    out_parts: list[str] = []
+    while True:
+        m = href_pat.search(s, pos)
+        if not m:
+            out_parts.append(s[pos:])
+            break
+        p1 = _extract_balanced_brace(s, m.end() - 1)
+        if not p1:
+            out_parts.append(s[pos : m.end()])
+            pos = m.end()
+            continue
+        url_txt, after1 = p1
+        ws_end = after1
+        while ws_end < len(s) and s[ws_end] in " \t\n":
+            ws_end += 1
+        p2 = _extract_balanced_brace(s, ws_end) if ws_end < len(s) and s[ws_end] == "{" else None
+        if not p2:
+            out_parts.append(s[pos:after1])
+            pos = after1
+            continue
+        lbl_txt, after2 = p2
+        out_parts.append(s[pos : m.start()])
+        out_parts.append(lbl_txt.strip() or url_txt.strip())
+        pos = after2
+    s = "".join(out_parts)
+
+    # 3. Strip pure layout / non-printing macros
+    s = _replace_latex_1arg_cmd(s, ("label", "vspace", "vspace*", "hspace", "hspace*", "bibliographystyle", "bibliography"), lambda _: "")
+    s = re.sub(
+        r"\\(?:centering|noindent|smallskip|medskip|bigskip|hfill|newpage|clearpage|maketitle|tableofcontents|"
+        r"small|footnotesize|scriptsize|normalsize|large|Large|LARGE|huge|Huge|protect)\b",
+        "",
+        s,
+    )
+
+    # 4. Inline formatting macros -> Markdown spans parsed into real Word bold/italic runs
+    s = _replace_latex_1arg_cmd(s, ("textbf", "mathbf", "bf"), lambda inner: f"**{inner.strip()}**" if inner.strip() else "")
+    s = _replace_latex_1arg_cmd(s, ("textit", "emph", "underline"), lambda inner: f"*{inner.strip()}*" if inner.strip() else "")
+    s = _replace_latex_1arg_cmd(s, ("texttt", "textsc", "text", "textrm", "textsf", "url"), lambda inner: inner.strip())
+    s = _replace_latex_1arg_cmd(s, ("footnote",), lambda inner: f" ({inner.strip()})" if inner.strip() else "")
+
+    # 5. Citations & cross-references -> clean readable brackets
+    s = _replace_latex_1arg_cmd(
+        s,
+        ("cite", "citep", "citet", "citeauthor", "citeyear", "parencite", "textcite"),
+        lambda inner: "[" + ", ".join(k.strip() for k in inner.split(",") if k.strip()) + "]",
+    )
+    s = _replace_latex_1arg_cmd(s, ("eqref",), lambda inner: f"({inner.strip()})")
+    s = _replace_latex_1arg_cmd(s, ("ref", "autoref", "cref", "Cref", "nameref"), lambda inner: f"[{inner.strip()}]")
+
+    # 6. Punctuation & TeX escapes
+    s = s.replace("``", "“").replace("''", "”").replace("---", "—").replace("--", "–")
+    s = s.replace("~", " ")
+    s = re.sub(r"\\([%&_#$])", r"\1", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+
+    # 7. Restore stashed math verbatim
+    for idx, orig_m in enumerate(protected):
+        s = s.replace(f"\uE030M{idx}\uE031", orig_m)
+    return s.strip()
+
+
+def _parse_latex_tabular_rows(tabular_body: str) -> list[list[str]]:
+    """Parse a LaTeX `tabular` environment body into 2D cell strings for native Word three-line table generation."""
+    body = tabular_body.strip()
+    # Skip column specification `{lccc}` (or optional width arg for tabular* `{width}{cols}`)
+    for _ in range(2):
+        if body.startswith("{"):
+            parsed = _extract_balanced_brace(body, 0)
+            if parsed:
+                body = body[parsed[1] :].lstrip()
+                if not body.startswith("{"):
+                    break
+        else:
+            break
+    # Remove rule / spacing commands
+    body = re.sub(r"\\(?:toprule|midrule|bottomrule|hline|addlinespace)\b(?:\[[^\]]*\])?", "", body)
+    body = re.sub(r"\\cmidrule(?:\([^)]*\))?\{[^}]*\}", "", body)
+    body = re.sub(r"\\cline\{[^}]*\}", "", body)
+    body = re.sub(r"\\rowcolor(?:\[[^\]]*\])?\{[^}]*\}", "", body)
+
+    # Expand \multicolumn{n}{align}{content} -> content
+    mc_pat = re.compile(r"\\multicolumn\s*\{")
+    pos = 0
+    mc_out: list[str] = []
+    while True:
+        m = mc_pat.search(body, pos)
+        if not m:
+            mc_out.append(body[pos:])
+            break
+        p1 = _extract_balanced_brace(body, m.end() - 1)
+        if not p1:
+            mc_out.append(body[pos : m.end()])
+            pos = m.end()
+            continue
+        i2 = p1[1]
+        while i2 < len(body) and body[i2] in " \t\n":
+            i2 += 1
+        p2 = _extract_balanced_brace(body, i2) if i2 < len(body) and body[i2] == "{" else None
+        if not p2:
+            mc_out.append(body[pos : p1[1]])
+            pos = p1[1]
+            continue
+        i3 = p2[1]
+        while i3 < len(body) and body[i3] in " \t\n":
+            i3 += 1
+        p3 = _extract_balanced_brace(body, i3) if i3 < len(body) and body[i3] == "{" else None
+        if not p3:
+            mc_out.append(body[pos : p2[1]])
+            pos = p2[1]
+            continue
+        mc_out.append(body[pos : m.start()])
+        mc_out.append(p3[0])
+        pos = p3[1]
+    body = "".join(mc_out)
+
+    # Split rows by `\\` (with optional `[2pt]` spacing)
+    raw_rows = re.split(r"\\\\(?:\s*\[[^\]]*\])?", body)
+    rows: list[list[str]] = []
+    for rr in raw_rows:
+        rr_clean = rr.strip()
+        if not rr_clean:
+            continue
+        cells = [_latex_inline_to_md(c.strip()) for c in re.split(r"(?<!\\)&", rr_clean)]
+        if any(c for c in cells):
+            rows.append(cells)
+    return rows
+
+
+def _extract_caption_from_env(env_body: str) -> str:
+    m = re.search(r"\\caption(?:\[[^\]]*\])?\s*\{", env_body)
+    if not m:
+        return ""
+    parsed = _extract_balanced_brace(env_body, m.end() - 1)
+    if not parsed:
+        return ""
+    return _latex_inline_to_md(parsed[0])
+
+
+def _extract_latex_blocks(txt: str) -> list[tuple[str, str]]:
+    """Parse LaTeX body into structured blocks for high-fidelity Word (.docx) conversion."""
+    cleaned = _strip_latex_comments_safe(txt)
+    blocks: list[tuple[str, str]] = []
+
+    def _emit_prose_chunk(chunk: str) -> None:
+        for raw in re.split(r"\n[ \t]*\n+", chunk.strip()):
+            b = raw.strip()
+            if not b:
+                continue
+            if _MD_IMG_ONLY_RE.match(b):
+                blocks.append(("img", b))
+                continue
+            if _is_md_table_block(b):
+                blocks.append(("tbl", b))
+                continue
+            m_tex = re.match(r"^\\(section|subsection|subsubsection|paragraph)\*?\s*\{", b)
+            if m_tex:
+                parsed = _extract_balanced_brace(b, m_tex.end() - 1)
+                if parsed:
+                    htxt, end_i = parsed
+                    lvl_map = {"section": "h1", "subsection": "h2", "subsubsection": "h3", "paragraph": "h3"}
+                    blocks.append((lvl_map[m_tex.group(1)], _latex_inline_to_md(htxt)))
+                    rest = b[end_i:].strip()
+                    if rest:
+                        _emit_prose_chunk(rest)
+                    continue
+            m_md = re.match(r"^(#{1,4})\s+(.+?)(?:\n([\s\S]*))?$", b)
+            if m_md:
+                lvl = f"h{min(3, max(1, len(m_md.group(1)) - 1)) if len(m_md.group(1)) >= 2 else 1}"
+                blocks.append((lvl, _latex_inline_to_md(m_md.group(2).strip())))
+                if m_md.group(3) and m_md.group(3).strip():
+                    _emit_prose_chunk(m_md.group(3).strip())
+                continue
+            conv = _latex_inline_to_md(b)
+            if conv:
+                blocks.append(("p", conv))
+
+    pos = 0
+    for m in _LATEX_TOP_ENV_RE.finditer(cleaned):
+        if m.start() > pos:
+            _emit_prose_chunk(cleaned[pos : m.start()])
+        env = m.group(1)
+        body = m.group(2)
+        env_base = env.rstrip("*")
+        if env_base == "abstract":
+            blocks.append(("h1", "Abstract"))
+            for para in re.split(r"\n[ \t]*\n+", body.strip()):
+                conv = _latex_inline_to_md(para.strip())
+                if conv:
+                    blocks.append(("p", conv))
+        elif env_base in ("table", "tabular"):
+            cap = _extract_caption_from_env(body)
+            if cap:
+                blocks.append(("caption", cap))
+            if env_base == "table":
+                m_tab = re.search(r"\\begin\{tabular\*?\}([\s\S]*?)\\end\{tabular\*?\}", body)
+                tab_body = m_tab.group(1) if m_tab else ""
+            else:
+                tab_body = body
+            rows = _parse_latex_tabular_rows(tab_body) if tab_body else []
+            if rows:
+                blocks.append(("tex_tbl", json.dumps(rows, ensure_ascii=False)))
+        elif env_base == "figure":
+            refs = re.findall(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}", body)
+            for ref in refs:
+                blocks.append(("tex_img", ref.strip()))
+            cap = _extract_caption_from_env(body)
+            if cap:
+                blocks.append(("caption", cap))
+        elif env_base in ("itemize", "enumerate"):
+            kind = "li_bullet" if env_base == "itemize" else "li_num"
+            items = re.split(r"\\item(?:\[[^\]]*\])?\s*", body)
+            for it in items[1:]:
+                conv = _latex_inline_to_md(it.strip())
+                if conv:
+                    blocks.append((kind, conv))
+        else:
+            # Display math environments (equation/align/gather/multline) -> preserved verbatim for native Word OMML
+            blocks.append(("p", m.group(0).strip()))
+        pos = m.end()
+
+    if pos < len(cleaned):
+        _emit_prose_chunk(cleaned[pos:])
+    return blocks
+
+
 def _build_fresh_docx_bytes(
     title: str,
     revised_text: str,
     original_text: str | None = None,
     track_changes: bool = True,
     author: str = "PaperHarness Co-Author",
+    source_type: str = "",
+    workspace_root: str | None = None,
 ) -> bytes:
-    """Fallback clean publication Word (.docx) builder when exporting non-.docx sources (e.g. .md/.tex/.pdf)."""
+    """Fallback clean publication Word (.docx) builder when exporting non-.docx sources (e.g. .md/.tex/.pdf).
+    Supports structured LaTeX conversion (abstract, booktabs tabular -> Word three-line table,
+    workspace \\includegraphics embedding including rasterized PDF/SVG figures, itemize/enumerate,
+    inline \\textbf/\\textit/\\emph, and native Word OMML equations).
+    """
     from backend.services.latex_to_omml import latex_to_docx_omml
 
     doc = Document()
@@ -3107,7 +3549,16 @@ def _build_fresh_docx_bytes(
         rev_id[0] += 1
         return v
 
+    is_latex_source = source_type in ("latex", "tex", "latex_dir") or bool(
+        re.search(
+            r"\\(?:section|subsection|begin\{(?:abstract|itemize|enumerate|tabular|table|figure|equation|align)\}|textbf|textit|emph|cite)\b",
+            revised_text or "",
+        )
+    )
+
     def parse_blocks(txt: str) -> list[tuple[str, str]]:
+        if is_latex_source:
+            return _extract_latex_blocks(txt)
         blocks: list[tuple[str, str]] = []
         for raw in re.split(r"\n[ \t]*\n+", (txt or "").replace("\r\n", "\n").strip()):
             b = raw.strip()
@@ -3119,14 +3570,6 @@ def _build_fresh_docx_bytes(
             if _is_md_table_block(b):
                 blocks.append(("tbl", b))
                 continue
-            m_tex = re.match(r"^\\(section|subsection|subsubsection)\*?\{((?:[^{}]|\{[^{}]*\})*)\}([\s\S]*)", b)
-            if m_tex:
-                lvl = {"section": "h1", "subsection": "h2", "subsubsection": "h3"}[m_tex.group(1)]
-                blocks.append((lvl, m_tex.group(2).strip()))
-                rest = m_tex.group(3).strip()
-                if rest:
-                    blocks.append(("p", rest))
-                continue
             m_md = re.match(r"^(#{1,4})\s+(.+?)(?:\n([\s\S]*))?$", b)
             if m_md:
                 lvl = f"h{min(3, max(1, len(m_md.group(1)) - 1)) if len(m_md.group(1)) >= 2 else 1}"
@@ -3134,8 +3577,35 @@ def _build_fresh_docx_bytes(
                 if m_md.group(3) and m_md.group(3).strip():
                     blocks.append(("p", m_md.group(3).strip()))
                 continue
+            lines = [ln.strip() for ln in b.splitlines() if ln.strip()]
+            if len(lines) >= 1 and all(re.match(r"^[-*•]\s+", ln) for ln in lines):
+                for ln in lines:
+                    blocks.append(("li_bullet", re.sub(r"^[-*•]\s+", "", ln)))
+                continue
+            if len(lines) >= 1 and all(re.match(r"^\d+[.)]\s+", ln) for ln in lines):
+                for ln in lines:
+                    blocks.append(("li_num", re.sub(r"^\d+[.)]\s+", "", ln)))
+                continue
             blocks.append(("p", b))
         return blocks
+
+    def _embed_tex_workspace_figure(ref: str) -> bool:
+        try:
+            from backend.services.tex_workspace import read_workspace_asset_preview
+
+            raw_bytes, media_type = read_workspace_asset_preview(ref, root_dir=workspace_root)
+            if media_type == "image/svg+xml":
+                svg_doc = pymupdf.open(stream=raw_bytes, filetype="svg")
+                raw_bytes = svg_doc[0].get_pixmap(matrix=pymupdf.Matrix(2.2, 2.2), alpha=False).tobytes("png")
+                svg_doc.close()
+            p_img = doc.add_paragraph()
+            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_img.paragraph_format.space_before = Pt(6)
+            p_img.paragraph_format.space_after = Pt(2)
+            p_img.add_run().add_picture(io.BytesIO(raw_bytes), width=Inches(5.4))
+            return True
+        except Exception:
+            return False
 
     def _emit_single_block(kind: str, txt: str, orig_txt: str | None = None, wrap_all: str | None = None) -> None:
         if kind == "img":
@@ -3145,13 +3615,39 @@ def _build_fresh_docx_bytes(
                 if m_loc:
                     try:
                         img_p = resolve_doc_asset_path(m_loc.group(1), m_loc.group(2))
-                        doc.add_paragraph().add_run().add_picture(str(img_p), width=Inches(5.4))
+                        p_img = doc.add_paragraph()
+                        p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        p_img.add_run().add_picture(str(img_p), width=Inches(5.4))
                         return
                     except Exception:
                         pass
             return
+        if kind == "tex_img":
+            if not _embed_tex_workspace_figure(txt):
+                p_ph = doc.add_paragraph()
+                p_ph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                r_ph = p_ph.add_run(f"[Figure: {txt}]")
+                r_ph.italic = True
+                r_ph.font.size = Pt(10)
+                r_ph.font.color.rgb = RGBColor(0x66, 0x6E, 0x7A)
+            return
+        if kind == "caption":
+            p_cap = doc.add_paragraph()
+            p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_cap.paragraph_format.space_before = Pt(2)
+            p_cap.paragraph_format.space_after = Pt(8)
+            _append_rich_tokens_to_fresh_para(p_cap._p, _parse_markdown_to_docx_tokens(txt), font_pt=10.0)
+            return
         if kind == "tbl":
             _add_fresh_docx_table(doc, _parse_md_table_rows(txt))
+            return
+        if kind == "tex_tbl":
+            try:
+                rows = json.loads(txt)
+                if isinstance(rows, list) and rows:
+                    _add_fresh_docx_table(doc, rows)
+            except Exception:
+                pass
             return
         if kind.startswith("h"):
             lvl = int(kind[1])
@@ -3159,6 +3655,12 @@ def _build_fresh_docx_bytes(
             run = h.add_run(txt)
             run.font.name = "Times New Roman"
             run.font.color.rgb = RGBColor(0x1E, 0x3A, 0x5F)
+            return
+        if kind in ("li_bullet", "li_num"):
+            p = doc.add_paragraph(style="List Bullet" if kind == "li_bullet" else "List Number")
+            p.paragraph_format.line_spacing = 1.25
+            p.paragraph_format.space_after = Pt(3)
+            _append_rich_tokens_to_fresh_para(p._p, _parse_markdown_to_docx_tokens(txt), font_pt=11.0)
             return
         p = doc.add_paragraph()
         p.paragraph_format.line_spacing = 1.35
@@ -3239,6 +3741,8 @@ def export_docx_bytes(
     track_changes: bool = True,
     author: str = "PaperHarness Co-Author",
     doc_id: str | None = None,
+    source_type: str = "",
+    workspace_root: str | None = None,
 ) -> bytes:
     """Export Word (.docx). When `doc_id` (or embedded doc-assets ID) resolves to an imported `source.docx`,
     patches the original Word file IN-PLACE preserving 100% of fonts, margins, columns, headers, footers,
@@ -3267,7 +3771,185 @@ def export_docx_bytes(
         original_text=original_text,
         track_changes=track_changes,
         author=author,
+        source_type=source_type,
+        workspace_root=workspace_root,
     )
+
+
+def _escape_latex_plain(text: str) -> str:
+    """Safely convert Markdown inline spans (`**bold**`, `*italic*`, `` `code` ``, links) and escape
+    LaTeX special characters (`%`, `&`, `#`, `_`, `~`, `^`) OUTSIDE math spans so generated `.tex` compiles cleanly.
+    """
+    if not text:
+        return ""
+    slots: list[str] = []
+
+    def _stash(val: str) -> str:
+        idx = len(slots)
+        slots.append(val)
+        return f"\uE040T{idx}\uE041"
+
+    def _esc_raw(s: str) -> str:
+        s = re.sub(r"(?<!\\)%", r"\\%", s)
+        s = re.sub(r"(?<!\\)&", r"\\&", s)
+        s = re.sub(r"(?<!\\)#", r"\\#", s)
+        s = re.sub(r"(?<!\\)_", r"\\_", s)
+        s = s.replace("~", r"\textasciitilde{}").replace("^", r"\textasciicircum{}")
+        return s
+
+    # 1. Stash math spans verbatim (never touch `$ ... $` / `$$ ... $$` / `\begin{equation}...`)
+    s = _MATH_TOKEN_RE.sub(lambda m: _stash(m.group(0)), text)
+
+    # 2. Stash inline code `` `...` ``
+    s = re.sub(r"`([^`\n]+)`", lambda m: _stash(f"\\texttt{{{_esc_raw(m.group(1))}}}"), s)
+
+    # 3. Stash Markdown links `[label](url)` -> `\href{url}{label}`
+    s = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+        lambda m: _stash(f"\\href{{{m.group(2)}}}{{{_esc_raw(m.group(1))}}}"),
+        s,
+    )
+
+    # 4. Stash inline bold/italic spans (escaping their plain text safely)
+    def _conv_md_span(m: re.Match[str]) -> str:
+        if m.group(2) is not None:
+            return _stash(f"\\textbf{{\\textit{{{_esc_raw(m.group(2))}}}}}")
+        if m.group(3) is not None:
+            return _stash(f"\\textbf{{{_esc_raw(m.group(3))}}}")
+        return _stash(f"\\textit{{{_esc_raw(m.group(4) or '')}}}")
+
+    s = _INLINE_MD_SPAN_RE.sub(_conv_md_span, s)
+
+    # 5. Escape remaining plain prose special chars
+    s = _esc_raw(s)
+
+    # 6. Restore stashed LaTeX & math fragments
+    for idx, val in enumerate(slots):
+        s = s.replace(f"\uE040T{idx}\uE041", val)
+    return s
+
+
+def _md_table_to_latex(block: str) -> str:
+    """Convert a Markdown pipe table into a clean publication-grade `booktabs` three-line LaTeX table."""
+    rows = _parse_md_table_rows(block)
+    if not rows or not rows[0]:
+        return _escape_latex_plain(block)
+    ncols = max(len(r) for r in rows)
+    col_spec = "l" + ("c" * max(0, ncols - 1))
+    lines = [
+        "\\begin{table}[t]",
+        "  \\centering",
+        f"  \\begin{{tabular}}{{{col_spec}}}",
+        "    \\toprule",
+    ]
+    for ri, rvals in enumerate(rows):
+        padded = [rvals[ci] if ci < len(rvals) else "" for ci in range(ncols)]
+        escaped = [_escape_latex_plain(c) for c in padded]
+        if ri == 0:
+            escaped = [f"\\textbf{{{c}}}" if c and not c.startswith("\\textbf{") else c for c in escaped]
+        lines.append("    " + " & ".join(escaped) + " \\\\")
+        if ri == 0 and len(rows) > 1:
+            lines.append("    \\midrule")
+    lines.extend([
+        "    \\bottomrule",
+        "  \\end{tabular}",
+        "\\end{table}",
+    ])
+    return "\n".join(lines)
+
+
+def _display_math_to_latex_env(inner: str) -> str:
+    body = inner.strip()
+    has_align_ops = ("\\\\" in body or "&" in body) and not re.search(
+        r"\\begin\{(?:aligned|cases|bmatrix|pmatrix|vmatrix|array)\}", body
+    )
+    if has_align_ops:
+        return f"\\begin{{align}}\n  {body}\n\\end{{align}}"
+    return f"\\begin{{equation}}\n  {body}\n\\end{{equation}}"
+
+
+def _markdown_to_latex_body(content: str) -> str:
+    """Structured converter from Word/Markdown/PDF extracted text to clean, compilable LaTeX body."""
+    raw_text = (content or "").replace("\r\n", "\n").strip()
+    if not raw_text:
+        return ""
+    # If the source already uses LaTeX structure (e.g. Sample Paper), keep LaTeX commands intact!
+    if re.search(r"\\(?:section|subsection|begin\{(?:equation|align|table|figure|abstract)\})\b", raw_text):
+        return raw_text
+
+    out_blocks: list[str] = []
+    for raw in re.split(r"\n[ \t]*\n+", raw_text):
+        b = raw.strip()
+        if not b:
+            continue
+
+        # 1. Standalone display math `$$ ... $$` -> equation / align
+        m_disp = re.fullmatch(r"\$\$([\s\S]+?)\$\$", b)
+        if m_disp:
+            out_blocks.append(_display_math_to_latex_env(m_disp.group(1)))
+            continue
+
+        # 2. Markdown image `![alt](url)` -> clean figure environment template
+        m_img = re.fullmatch(r"!\[([^\]]*)\]\(([^)\s]+)\)", b)
+        if m_img:
+            alt = m_img.group(1).strip() or "Figure"
+            fname = Path(m_img.group(2).split("?")[0]).name or "figure.png"
+            out_blocks.append(
+                "\\begin{figure}[t]\n"
+                "  \\centering\n"
+                f"  % TODO: 请确保图片文件 {fname} 位于 .tex 同目录或 figures/ 目录下\n"
+                f"  \\includegraphics[width=0.95\\linewidth]{{{fname}}}\n"
+                f"  \\caption{{{_escape_latex_plain(alt)}}}\n"
+                "\\end{figure}"
+            )
+            continue
+
+        # 3. Markdown table -> booktabs three-line table
+        if _is_md_table_block(b):
+            out_blocks.append(_md_table_to_latex(b))
+            continue
+
+        # 4. Markdown headings (`#`/`##`/`###`/`####`) + optional body lines
+        m_hd = re.match(r"^(#{1,4})\s+(.+?)(?:\n([\s\S]*))?$", b)
+        if m_hd:
+            hashes = len(m_hd.group(1))
+            htxt = re.sub(r"^\*\*(.+)\*\*$", r"\1", m_hd.group(2).strip())
+            cmd = "\\section" if hashes <= 2 else ("\\subsection" if hashes == 3 else "\\subsubsection")
+            out_blocks.append(f"{cmd}{{{_escape_latex_plain(htxt)}}}")
+            rest = (m_hd.group(3) or "").strip()
+            if rest:
+                out_blocks.append(_markdown_to_latex_body(rest))
+            continue
+
+        # 5. Bullet / numbered lists -> itemize / enumerate
+        lines = [ln.strip() for ln in b.splitlines() if ln.strip()]
+        if lines and all(re.match(r"^[-*•]\s+", ln) for ln in lines):
+            items = ["  \\item " + _escape_latex_plain(re.sub(r"^[-*•]\s+", "", ln)) for ln in lines]
+            out_blocks.append("\\begin{itemize}\n" + "\n".join(items) + "\n\\end{itemize}")
+            continue
+        if lines and all(re.match(r"^\d+[.)]\s+", ln) for ln in lines):
+            items = ["  \\item " + _escape_latex_plain(re.sub(r"^\d+[.)]\s+", "", ln)) for ln in lines]
+            out_blocks.append("\\begin{enumerate}\n" + "\n".join(items) + "\n\\end{enumerate}")
+            continue
+
+        # 6. Normal prose paragraph (also promote inline `$$...$$` cleanly)
+        if "$$" in b:
+            parts: list[str] = []
+            last = 0
+            for mm in re.finditer(r"\$\$([\s\S]+?)\$\$", b):
+                pre = b[last : mm.start()].strip()
+                if pre:
+                    parts.append(_escape_latex_plain(pre))
+                parts.append(_display_math_to_latex_env(mm.group(1)))
+                last = mm.end()
+            tail = b[last:].strip()
+            if tail:
+                parts.append(_escape_latex_plain(tail))
+            out_blocks.append("\n".join(parts))
+        else:
+            out_blocks.append(_escape_latex_plain(b))
+
+    return "\n\n".join(out_blocks)
 
 
 def export_latex_string(
@@ -3281,7 +3963,8 @@ def export_latex_string(
     - When `preamble` already contains `\\begin{document}` (as produced by `split_tex_document_lossless`),
       reassembles `preamble + content + postamble` verbatim with ZERO duplicate `\\begin{document}` or injected `\\maketitle`.
     - When `source_type == 'latex'` (e.g. an imported `.tex` subfile without `\\begin{document}`), returns `content` untouched.
-    - Only wraps with a default article preamble when converting a non-LaTeX document (`.md`/`.docx`/`.pdf`) to `.tex`.
+    - When converting a non-LaTeX document (`.md`/`.docx`/`.pdf`), converts headings, bold/italic, Markdown tables
+      (`booktabs`), lists (`itemize`/`enumerate`), display math (`equation`/`align`), and detects CJK (`xeCJK`).
     """
     if preamble and re.search(r"\\begin\{document\}", preamble):
         if postamble:
@@ -3300,15 +3983,16 @@ def export_latex_string(
     if source_type in ("latex", "tex", "latex_dir") or re.search(r"\\documentclass\b|\\begin\{document\}", content or ""):
         return content
 
-    # Convert markdown headings only when exporting from non-LaTeX source (.docx / .md / .pdf)
-    tex_body = content
-    tex_body = re.sub(r"^##\s+(.+)$", r"\\section{\1}", tex_body, flags=re.M)
-    tex_body = re.sub(r"^###\s+(.+)$", r"\\subsection{\1}", tex_body, flags=re.M)
-    tex_body = re.sub(r"^####\s+(.+)$", r"\\subsubsection{\1}", tex_body, flags=re.M)
+    # Structured conversion when exporting from non-LaTeX source (.docx / .md / .pdf / sample)
+    tex_body = _markdown_to_latex_body(content)
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", f"{title}\n{content}"))
+    cjk_pkg = "% 含中文内容，请使用 XeLaTeX 编译\n\\usepackage{xeCJK}\n" if has_cjk else ""
+    safe_title = _escape_latex_plain(title or "Untitled Manuscript")
     return (
         "\\documentclass[10pt,twocolumn,letterpaper]{article}\n"
         "\\usepackage{amsmath,amssymb,booktabs,graphicx,hyperref}\n"
-        f"\\title{{{title}}}\n"
+        f"{cjk_pkg}"
+        f"\\title{{{safe_title}}}\n"
         "\\author{PaperHarness Author}\n"
         "\\date{}\n\n"
         "\\begin{document}\n"
